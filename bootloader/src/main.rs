@@ -10,7 +10,10 @@ mod console;
 mod elf;
 mod fs;
 
-use common::{fill_rect, FrameBufferConfig, PIXEL_BGR, PIXEL_BLT_ONLY, PIXEL_RGB};
+use common::{
+    FrameBufferConfig, FrameBufferWriter, MemoryMap, PixelColor, PixelWriter, PIXEL_BGR,
+    PIXEL_BLT_ONLY, PIXEL_RGB,
+};
 use console::Console;
 use core::ffi::c_void;
 use core::panic::PanicInfo;
@@ -66,7 +69,8 @@ unsafe fn boot(
     }
 
     console.write_ascii("Drawing from bootloader...\r\n");
-    fill_rect(&frame_buffer, 40, 40, 280, 80, 0, 200, 80);
+    let mut writer = FrameBufferWriter::from_config(frame_buffer).ok_or("unsupported pixel format")?;
+    writer.fill_rect(40, 40, 280, 80, PixelColor::new(0, 200, 80));
 
     console.write_ascii("Loading kernel.elf...\r\n");
     let root = fs::open_root_dir(image_handle, boot_services)?;
@@ -77,13 +81,17 @@ unsafe fn boot(
     let entry = elf::load_kernel(boot_services, kernel_bytes, kernel_size)?;
     ((*boot_services).free_pool)(kernel_bytes as *mut c_void);
 
+    console.write_ascii("Getting memory map...\r\n");
+    let memory_map = obtain_memory_map(boot_services)?;
+
     console.write_ascii("Exiting boot services...\r\n");
-    exit_boot_services(image_handle, boot_services)?;
+    exit_boot_services(image_handle, boot_services, &memory_map)?;
 
     // ここから先はブートサービスも ConOut も使えない。
-    let kernel_main: extern "sysv64" fn(*const FrameBufferConfig) -> ! =
+    // メモリマップのバッファは AllocatePool したまま残し、カーネルへ渡す。
+    let kernel_main: extern "sysv64" fn(*const FrameBufferConfig, *const MemoryMap) -> ! =
         core::mem::transmute(entry as usize);
-    kernel_main(&frame_buffer);
+    kernel_main(&frame_buffer, &memory_map);
 }
 
 unsafe fn open_frame_buffer(
@@ -113,12 +121,10 @@ unsafe fn open_frame_buffer(
     })
 }
 
-/// メモリマップを取り直しながら ExitBootServices を呼ぶ。
-/// マップキーが古いと失敗するので、成功するまで繰り返す。
-unsafe fn exit_boot_services(
-    image_handle: efi::Handle,
+/// メモリマップ用のバッファを確保し、いまの内容を書き込む。
+unsafe fn obtain_memory_map(
     boot_services: *mut efi::BootServices,
-) -> Result<(), &'static str> {
+) -> Result<MemoryMap, &'static str> {
     let mut map_size = 0usize;
     let mut map_key = 0usize;
     let mut descriptor_size = 0usize;
@@ -142,12 +148,44 @@ unsafe fn exit_boot_services(
         return Err("AllocatePool for memory map failed");
     }
 
+    let mut current_size = map_size;
+    let status = ((*boot_services).get_memory_map)(
+        &mut current_size,
+        buffer as *mut efi::MemoryDescriptor,
+        &mut map_key,
+        &mut descriptor_size,
+        &mut descriptor_version,
+    );
+    if status.is_error() {
+        return Err("GetMemoryMap failed");
+    }
+
+    // bytes には確保した容量を入れる。ExitBootServices 直前の再取得でも同じバッファを使う。
+    let _ = current_size;
+    Ok(MemoryMap {
+        buffer: buffer as *const u8,
+        bytes: map_size,
+        descriptor_size,
+    })
+}
+
+/// メモリマップを取り直しながら ExitBootServices を呼ぶ。
+/// マップキーが古いと失敗するので、成功するまで繰り返す。
+unsafe fn exit_boot_services(
+    image_handle: efi::Handle,
+    boot_services: *mut efi::BootServices,
+    memory_map: &MemoryMap,
+) -> Result<(), &'static str> {
+    let mut map_key = 0usize;
+    let mut descriptor_size = memory_map.descriptor_size;
+    let mut descriptor_version = 0u32;
+
     // ExitBootServices の直前にマップを取り、そのキーを渡す。
     for _ in 0..8 {
-        let mut current_size = map_size;
+        let mut current_size = memory_map.bytes;
         let status = ((*boot_services).get_memory_map)(
             &mut current_size,
-            buffer as *mut efi::MemoryDescriptor,
+            memory_map.buffer as *mut efi::MemoryDescriptor,
             &mut map_key,
             &mut descriptor_size,
             &mut descriptor_version,

@@ -2,14 +2,20 @@
 
 x86-64 の PC で、OS を介さずに UEFI からプログラムを起動する学習用リポジトリです。
 
-いま入っているのは、第 2 章相当の内容です。
+いま入っているのは、第 2 章と第 3 章に相当する内容です。
 
-- UEFI アプリとして起動し、画面にメッセージを出す
-- UEFI からメモリマップを取得し、起動ディスク上の `\memmap` に保存する
+- 第 2 章: UEFI アプリがメモリマップを取得し、ファイルへ保存する（履歴上の実装）
+- 第 3 章: ブートローダがカーネルを読み込み、両方からフレームバッファへピクセルを描く
 
 UEFI の型と定数には [r-efi](https://crates.io/crates/r-efi) を使います。選んだ理由と、EDK II との関係は [docs/uefi-and-r-efi.md](docs/uefi-and-r-efi.md) に書いてあります。
 
-実行ファイルの名前は `BOOTX64.EFI` です。FAT 形式のディスクの `/EFI/BOOT` に置くと、UEFI ファームウェアがそれを見つけて起動します。
+起動の流れは次のとおりです。
+
+1. UEFI ファームウェアが `/EFI/BOOT/BOOTX64.EFI`（ブートローダ）を実行する
+2. ブートローダが画面に文字と緑の矩形を描く
+3. ブートローダが `\kernel.elf` を読み込み、メモリへ配置する
+4. UEFI のブートサービスを終了する
+5. カーネルがオレンジの矩形を描いて停止する
 
 ## 必要なもの（Windows）
 
@@ -27,24 +33,28 @@ PowerShell で、このリポジトリのフォルダに移動してから実行
 
 ```powershell
 rustup target add x86_64-unknown-uefi
-cargo build --release
+rustup target add x86_64-unknown-none
+cargo build --release -p bootloader --target x86_64-unknown-uefi
+cargo build --release -p kernel --target x86_64-unknown-none
 ```
 
 成功すると、次のファイルができます。
 
 ```text
 target\x86_64-unknown-uefi\release\BOOTX64.efi
+target\x86_64-unknown-none\release\kernel
 ```
 
-UEFI の慣習に合わせて、ディスク上では `BOOTX64.EFI` という名前で置きます。
+UEFI の慣習に合わせて、ブートローダはディスク上で `BOOTX64.EFI` という名前で置きます。カーネルは `kernel.elf` という名前で、ディスクのルートに置きます。
 
 ## 起動ディスクの用意
 
-QEMU は、フォルダを FAT ディスクとして見せる機能があります。追加のディスク作成ツールは不要です。メモリマップのファイルをホスト側へ書き戻すため、`fat:rw:` を使います。
+QEMU は、フォルダを FAT ディスクとして見せる機能があります。追加のディスク作成ツールは不要です。
 
 ```powershell
 New-Item -ItemType Directory -Force -Path esp\EFI\BOOT | Out-Null
 Copy-Item target\x86_64-unknown-uefi\release\BOOTX64.efi esp\EFI\BOOT\BOOTX64.EFI
+Copy-Item target\x86_64-unknown-none\release\kernel esp\kernel.elf
 ```
 
 これで `esp` フォルダの中身が、次の配置になります。
@@ -54,9 +64,8 @@ esp\
   EFI\
     BOOT\
       BOOTX64.EFI
+  kernel.elf
 ```
-
-起動に成功すると、同じ `esp` フォルダに `memmap` ができます。
 
 ## QEMU で実行
 
@@ -77,39 +86,52 @@ Copy-Item "C:\Program Files\qemu\share\edk2-i386-vars.fd" .\edk2-vars.fd -Force
   -net none
 ```
 
-起動すると、QEMU の画面に次のような文字が出ます。
+起動すると、QEMU の画面に次のような文字が出たあと、緑の矩形とオレンジの矩形が描かれます。
 
 ```text
-Hello, my-os!
-Getting memory map...
-Saved memory map to \memmap (... entries).
-Halting.
+Hello, my-os bootloader!
+Drawing from bootloader...
+Loading kernel.elf...
+Exiting boot services...
 ```
 
-ウィンドウを閉じると QEMU が終了します。そのあと、リポジトリの `esp\memmap` をメモ帳などで開けます。1 行がメモリのひとまとまりで、種類・開始アドレス・ページ数などが並びます。
+緑の矩形はブートローダが描き、オレンジの矩形はカーネルが描きます。ウィンドウを閉じると QEMU が終了します。
 
 ファームウェアファイルが見つからない場合は、QEMU の `share` フォルダを確認してください。名前が `OVMF.fd` や `OVMF_CODE.fd` になっていることもあります。
 
-FAT のディスクイメージを自分で作る場合も、配置は同じです。イメージの `/EFI/BOOT/BOOTX64.EFI` に実行ファイルを置き、`-drive format=raw,file=disk.img` のように指定します。書き戻しができるイメージ形式にしてください。
+`kernel.elf` が無い、または壊れている場合は、ブートローダが `ERROR:` から始まるメッセージを出して止まります。
+
+FAT のディスクイメージを自分で作る場合も、配置は同じです。
 
 ## プログラムがしていること
 
+### ブートローダ
+
 1. UEFI が `efi_main` を呼ぶ
-2. 引数のシステムテーブルから、画面出力用の `ConOut` を取り出す
-3. `OutputString` でメッセージを表示する
-4. ブートサービスの `GetMemoryMap` で、いまのメモリの使われ方を取得する
-5. 起動に使ったディスクを開き、`\memmap` へ文字として書き出す
-6. 結果が消えないように、その場で停止する
+2. システムテーブルから `ConOut` を取り出し、メッセージを表示する
+3. GOP（Graphics Output Protocol）からフレームバッファの番地と解像度を得る
+4. フレームバッファへ直接ピクセルを書いて、緑の矩形を描く
+5. 起動ディスクから `\kernel.elf` を読む
+6. ELF のロード可能なセグメントを、リンク時に決めた番地へコピーする
+7. メモリマップを取り直し、`ExitBootServices` を呼ぶ
+8. カーネルの入口へ飛び、フレームバッファ情報を渡す
 
-`src/` 以下は標準ライブラリを使いません（`no_std`）。OS がまだ無いので、Rust の `println!` は使えず、UEFI が用意した画面出力とファイル操作を直接呼びます。
+### カーネル
 
-第 1 章では、必要な構造体だけを自分で定義していました。第 2 章からは、UEFI 仕様の定義を持つ r-efi を使います。
+1. ブートローダからフレームバッファ情報を受け取る
+2. オレンジの矩形を描く
+3. その場で停止する
+
+`bootloader/` と `kernel/` は標準ライブラリを使いません（`no_std`）。カーネルは UEFI をもう使えないので、画面出力も自分でフレームバッファへ書きます。
+
+エラーが起きたときは、ブートローダがステータスを見てメッセージを出し、そこで止まります。
 
 ## ソースの見方
 
-- `src/main.rs` … 起動処理の入口
-- `src/console.rs` … 画面への文字出力
-- `src/memory_map.rs` … メモリマップの取得とファイル保存
-- `Cargo.toml` … 実行ファイル名を `BOOTX64` にし、r-efi を依存にしている
-- `.cargo/config.toml` … 常に `x86_64-unknown-uefi` 向けにビルドする
+- `bootloader/src/main.rs` … ブートローダの入口
+- `bootloader/src/elf.rs` … カーネル ELF の読み込み
+- `bootloader/src/fs.rs` … 起動ディスクからのファイル読み込み
+- `kernel/src/main.rs` … カーネルの入口と描画
+- `kernel/linker.ld` … カーネルを 1MiB 付近へ配置する
+- `common/src/lib.rs` … フレームバッファ情報とピクセル描画
 - `docs/uefi-and-r-efi.md` … EDK II とは何か、r-efi を使う判断

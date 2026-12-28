@@ -1,0 +1,13 @@
+[package]
+name = "bootloader"
+version = "0.1.0"
+edition = "2021"
+description = "カーネルを読み込み、UEFIのブートサービスを終了して制御を渡す"
+
+[dependencies]
+common = { path = "../common" }
+r-efi = "7.2.0"
+
+[[bin]]
+name = "BOOTX64"
+path = "src/main.rs"

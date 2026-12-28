@@ -3,10 +3,22 @@
 version = 4
 
 [[package]]
-name = "my-os"
+name = "bootloader"
 version = "0.1.0"
 dependencies = [
+ "common",
  "r-efi",
+]
+
+[[package]]
+name = "common"
+version = "0.1.0"
+
+[[package]]
+name = "kernel"
+version = "0.1.0"
+dependencies = [
+ "common",
 ]
 
 [[package]]

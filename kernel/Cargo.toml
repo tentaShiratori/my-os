@@ -1,0 +1,12 @@
+[package]
+name = "kernel"
+version = "0.1.0"
+edition = "2021"
+description = "ブートローダから起動される、最初のカーネル"
+
+[dependencies]
+common = { path = "../common" }
+
+[[bin]]
+name = "kernel"
+path = "src/main.rs"

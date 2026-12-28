@@ -1,0 +1,166 @@
+//! ブートローダ。画面に描画し、カーネルを読み込んで制御を渡す。
+//!
+//! ファームウェアは `/EFI/BOOT/BOOTX64.EFI` を実行する。
+//! カーネルは同じディスクの `\kernel.elf` に置く。
+
+#![no_std]
+#![no_main]
+
+mod console;
+mod elf;
+mod fs;
+
+use common::{fill_rect, FrameBufferConfig, PIXEL_BGR, PIXEL_BLT_ONLY, PIXEL_RGB};
+use console::Console;
+use core::ffi::c_void;
+use core::panic::PanicInfo;
+use core::ptr;
+use r_efi::efi;
+use r_efi::protocols::graphics_output;
+
+#[panic_handler]
+fn panic(_info: &PanicInfo) -> ! {
+    loop {}
+}
+
+fn halt() -> ! {
+    loop {}
+}
+
+fn fail(console: &Console, message: &str) -> ! {
+    console.write_ascii("ERROR: ");
+    console.write_ascii(message);
+    console.write_ascii("\r\n");
+    halt();
+}
+
+#[no_mangle]
+pub extern "efiapi" fn efi_main(
+    image_handle: efi::Handle,
+    system_table: *mut efi::SystemTable,
+) -> efi::Status {
+    let console = unsafe { Console::from_system_table(system_table) };
+    console.write_ascii("Hello, my-os bootloader!\r\n");
+
+    match unsafe { boot(image_handle, system_table, &console) } {
+        Ok(()) => halt(),
+        Err(message) => fail(&console, message),
+    }
+}
+
+unsafe fn boot(
+    image_handle: efi::Handle,
+    system_table: *mut efi::SystemTable,
+    console: &Console,
+) -> Result<(), &'static str> {
+    let boot_services = (*system_table).boot_services;
+    if boot_services.is_null() {
+        return Err("boot services is null");
+    }
+
+    let frame_buffer = open_frame_buffer(boot_services)?;
+    if frame_buffer.pixel_format == PIXEL_BLT_ONLY
+        || (frame_buffer.pixel_format != PIXEL_RGB && frame_buffer.pixel_format != PIXEL_BGR)
+    {
+        return Err("unsupported pixel format");
+    }
+
+    console.write_ascii("Drawing from bootloader...\r\n");
+    fill_rect(&frame_buffer, 40, 40, 280, 80, 0, 200, 80);
+
+    console.write_ascii("Loading kernel.elf...\r\n");
+    let root = fs::open_root_dir(image_handle, boot_services)?;
+    let mut kernel_name = fs::utf16_kernel_name();
+    let (kernel_bytes, kernel_size) = fs::read_file(root, boot_services, &mut kernel_name)?;
+    ((*root).close)(root);
+
+    let entry = elf::load_kernel(boot_services, kernel_bytes, kernel_size)?;
+    ((*boot_services).free_pool)(kernel_bytes as *mut c_void);
+
+    console.write_ascii("Exiting boot services...\r\n");
+    exit_boot_services(image_handle, boot_services)?;
+
+    // ここから先はブートサービスも ConOut も使えない。
+    let kernel_main: extern "sysv64" fn(*const FrameBufferConfig) -> ! =
+        core::mem::transmute(entry as usize);
+    kernel_main(&frame_buffer);
+}
+
+unsafe fn open_frame_buffer(
+    boot_services: *mut efi::BootServices,
+) -> Result<FrameBufferConfig, &'static str> {
+    let mut gop_ptr: *mut c_void = ptr::null_mut();
+    let mut guid = graphics_output::PROTOCOL_GUID;
+    let status =
+        ((*boot_services).locate_protocol)(&mut guid, ptr::null_mut(), &mut gop_ptr);
+    if status.is_error() || gop_ptr.is_null() {
+        return Err("LocateProtocol GOP failed");
+    }
+
+    let gop = gop_ptr as *mut graphics_output::Protocol;
+    let mode = (*gop).mode;
+    if mode.is_null() || (*mode).info.is_null() {
+        return Err("GOP mode is null");
+    }
+
+    let info = &*(*mode).info;
+    Ok(FrameBufferConfig {
+        frame_buffer: (*mode).frame_buffer_base as *mut u8,
+        pixels_per_scan_line: info.pixels_per_scan_line,
+        horizontal_resolution: info.horizontal_resolution,
+        vertical_resolution: info.vertical_resolution,
+        pixel_format: info.pixel_format,
+    })
+}
+
+/// メモリマップを取り直しながら ExitBootServices を呼ぶ。
+/// マップキーが古いと失敗するので、成功するまで繰り返す。
+unsafe fn exit_boot_services(
+    image_handle: efi::Handle,
+    boot_services: *mut efi::BootServices,
+) -> Result<(), &'static str> {
+    let mut map_size = 0usize;
+    let mut map_key = 0usize;
+    let mut descriptor_size = 0usize;
+    let mut descriptor_version = 0u32;
+
+    let status = ((*boot_services).get_memory_map)(
+        &mut map_size,
+        ptr::null_mut(),
+        &mut map_key,
+        &mut descriptor_size,
+        &mut descriptor_version,
+    );
+    if status != efi::Status::BUFFER_TOO_SMALL {
+        return Err("GetMemoryMap size query failed");
+    }
+
+    map_size += descriptor_size.saturating_mul(8);
+    let mut buffer: *mut c_void = ptr::null_mut();
+    let status = ((*boot_services).allocate_pool)(efi::LOADER_DATA, map_size, &mut buffer);
+    if status.is_error() || buffer.is_null() {
+        return Err("AllocatePool for memory map failed");
+    }
+
+    // ExitBootServices の直前にマップを取り、そのキーを渡す。
+    for _ in 0..8 {
+        let mut current_size = map_size;
+        let status = ((*boot_services).get_memory_map)(
+            &mut current_size,
+            buffer as *mut efi::MemoryDescriptor,
+            &mut map_key,
+            &mut descriptor_size,
+            &mut descriptor_version,
+        );
+        if status.is_error() {
+            return Err("GetMemoryMap failed");
+        }
+
+        let status = ((*boot_services).exit_boot_services)(image_handle, map_key);
+        if !status.is_error() {
+            return Ok(());
+        }
+    }
+
+    Err("ExitBootServices failed")
+}

@@ -2,7 +2,11 @@
 name = "my-os"
 version = "0.1.0"
 edition = "2021"
-description = "UEFIから起動して画面に短いメッセージを表示する学習用プログラム"
+description = "UEFIアプリでメッセージを表示し、メモリマップをファイルへ保存する学習用プログラム"
+
+[dependencies]
+# UEFI仕様の型・定数・プロトコル定義。安全なラッパーは提供しない。
+r-efi = "7.2.0"
 
 [[bin]]
 name = "BOOTX64"

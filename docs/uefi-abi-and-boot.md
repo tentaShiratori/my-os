@@ -2,7 +2,7 @@
 
 この文書は、Rust で学習用 OS を進めるときに出てくる、ABI と UEFI、そして電源投入から OS が動き始めるまでの関係を説明する学習用のメモです。
 
-いまの `main` に入っているのは第 2 章相当の内容です。実行ファイル `BOOTX64.EFI` は UEFI アプリとして起動し、画面に文字を出してメモリマップを保存します。入口は [`src/main.rs`](../src/main.rs) の `efi_main` で、呼び出し規約は `extern "efiapi"` です。第 3 章では、この `BOOTX64.EFI` がブートローダになり、カーネルを読み込む形に進みます。第 3 章の実装は未マージの作業にあります。
+いまの `main` に入っているのは第 2 章相当の内容です。実行ファイル `BOOTX64.EFI` は UEFI アプリとして起動し、画面に文字を出してメモリマップを保存します。入口は [`src/main.rs`](https://github.com/tentaShiratori/my-os/blob/a6aad4d8b0c93ce149b81f466d8faa5bd0fab4d7/src/main.rs) の `efi_main` で、呼び出し規約は `extern "efiapi"` です。このリンクは、第 2 章時点のコミット [`a6aad4d`](https://github.com/tentaShiratori/my-os/commit/a6aad4d8b0c93ce149b81f466d8faa5bd0fab4d7) に固定しています。第 3 章では、この `BOOTX64.EFI` がブートローダになり、カーネルを読み込む形に進みます。第 3 章の実装は未マージの作業にあります。
 
 構造体のフィールドがメモリ上でどう並ぶかは、第 1 章の配置の話とつながっています。この文書では、その並びを決めているルールの出どころと、起動全体の役割分担を順に見ます。
 
@@ -40,7 +40,7 @@ pub extern "efiapi" fn efi_main(
 ) -> efi::Status {
 ```
 
-`extern "efiapi"` は、UEFI 仕様が定める呼び出し方を使う指定です。x86-64 では、これが Microsoft x64 の呼び出し規約になります。r-efi の `OutputString` や `GetMemoryMap` の関数ポインタも、同じ `efiapi` です。画面出力は [`src/console.rs`](../src/console.rs) から、メモリマップ取得は [`src/memory_map.rs`](../src/memory_map.rs) から、この関数ポインタを呼びます。
+`extern "efiapi"` は、UEFI 仕様が定める呼び出し方を使う指定です。x86-64 では、これが Microsoft x64 の呼び出し規約になります。r-efi の `OutputString` や `GetMemoryMap` の関数ポインタも、同じ `efiapi` です。画面出力は [`src/console.rs`](https://github.com/tentaShiratori/my-os/blob/a6aad4d8b0c93ce149b81f466d8faa5bd0fab4d7/src/console.rs) から、メモリマップ取得は [`src/memory_map.rs`](https://github.com/tentaShiratori/my-os/blob/a6aad4d8b0c93ce149b81f466d8faa5bd0fab4d7/src/memory_map.rs) から、この関数ポインタを呼びます。これらのリンクも、第 2 章時点の同じコミットに固定しています。
 
 Linux など多くの x86-64 環境では、別の System V ABI が使われます。引数を入れるレジスタが違うので、UEFI の機能を呼ぶときは `efiapi` を明示します。
 
@@ -73,11 +73,8 @@ BIOS は、昔からあるファームウェアの一種です。UEFI は、そ�
 
 ```mermaid
 flowchart TD
-    power[電源を入れる] --> cpu[CPU が命令を実行する]
-    cpu --> fw[UEFI ファームウェア]
-    fw --> boot["BOOTX64.EFI（ブートローダ）"]
+    fw[UEFI ファームウェア] --> boot["BOOTX64.EFI（ブートローダ）"]
     boot --> kernel[カーネル]
-    kernel --> os[OS が動き始める]
 ```
 
 カーネルは、OS の中心部分です。メモリや CPU、デバイスを管理し、その上でアプリが動きます。OS は、カーネルに加えて、ターミナルやファイルを扱う仕組みなども含めたシステム全体を指すことが多いです。カーネルが動き始めた時点で、OS が動き始めています。OS は、カーネルのあとに起動する別のプログラム、という順番ではありません。

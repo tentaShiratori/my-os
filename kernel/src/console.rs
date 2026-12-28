@@ -1,8 +1,12 @@
-//! 25行×80列のコンソール。文字を内部バッファに持ち、あふれたら1行スクロールして描き直す。
+//! 25行×80列のコンソール。文字を内部バッファに持ち、あふれたら1行スクロールする。
+//!
+//! 第9章では、画面へ直接描かず、コンソール用ウィンドウの影バッファへ描く。
+//! 速いスクロールでは、影バッファの画素を上へずらしてから、最終行だけ描き直す。
 
-use crate::font::{BitmapFont, FONT_WIDTH, FONT_UNSCII_16};
+use crate::font::{BitmapFont, FONT_HEIGHT, FONT_UNSCII_16, FONT_WIDTH};
 use crate::graphics;
-use common::PixelColor;
+use crate::layer;
+use common::{PixelColor, PixelWriter};
 use core::fmt::{self, Write};
 use core::ptr::addr_of_mut;
 
@@ -17,6 +21,8 @@ pub struct Console {
     buffer: [[u8; COLUMNS]; ROWS],
     cursor_col: usize,
     cursor_row: usize,
+    /// 影バッファをずらす速いスクロールを使うか。
+    fast_scroll: bool,
 }
 
 impl Console {
@@ -26,9 +32,14 @@ impl Console {
             buffer: [[b' '; COLUMNS]; ROWS],
             cursor_col: 0,
             cursor_row: 0,
+            fast_scroll: false,
         };
         console.clear();
         console
+    }
+
+    pub fn set_fast_scroll(&mut self, enabled: bool) {
+        self.fast_scroll = enabled;
     }
 
     pub fn clear(&mut self) {
@@ -63,6 +74,11 @@ impl Console {
         }
     }
 
+    /// 計測用に、1行スクロールする。
+    pub fn scroll_for_measure(&mut self) {
+        self.scroll();
+    }
+
     fn newline(&mut self) {
         self.cursor_col = 0;
         if self.cursor_row + 1 < ROWS {
@@ -80,7 +96,25 @@ impl Console {
         }
         self.buffer[ROWS - 1] = [b' '; COLUMNS];
         self.cursor_row = ROWS - 1;
-        self.redraw();
+
+        if self.fast_scroll && console_window_ready() {
+            self.scroll_pixels();
+            let mut col = 0;
+            while col < COLUMNS {
+                self.draw_cell(col, ROWS - 1);
+                col += 1;
+            }
+        } else {
+            self.redraw();
+        }
+    }
+
+    fn scroll_pixels(&mut self) {
+        layer::with_layers(|layers| {
+            let id = console_window_id();
+            layers.layer_mut(id).window.scroll_up(FONT_HEIGHT);
+        });
+        refresh_console();
     }
 
     fn redraw(&self) {
@@ -99,9 +133,18 @@ impl Console {
         let x = (col as u32) * FONT_WIDTH;
         let y = (row as u32) * self.font.height();
         let c = self.buffer[row][col];
-        graphics::with_writer(|writer| {
-            self.font.write_char(writer, x, y, c, FG, Some(BG));
-        });
+        if console_window_ready() {
+            layer::with_layers(|layers| {
+                let id = console_window_id();
+                let window = &mut layers.layer_mut(id).window;
+                self.font.write_char(window, x, y, c, FG, Some(BG));
+            });
+            refresh_cell(x, y);
+        } else {
+            graphics::with_writer(|writer| {
+                self.font.write_char(writer, x, y, c, FG, Some(BG));
+            });
+        }
     }
 }
 
@@ -113,11 +156,28 @@ impl Write for Console {
 }
 
 static mut CONSOLE: Option<Console> = None;
+static mut CONSOLE_WINDOW: Option<usize> = None;
 
 pub fn init() {
     unsafe {
         *addr_of_mut!(CONSOLE) = Some(Console::new());
     }
+}
+
+/// コンソールの描画先を、レイヤ上のウィンドウにする。
+pub fn attach_window(id: usize) {
+    unsafe {
+        *addr_of_mut!(CONSOLE_WINDOW) = Some(id);
+    }
+    with_console(|console| console.redraw());
+}
+
+pub fn set_fast_scroll(enabled: bool) {
+    with_console(|console| console.set_fast_scroll(enabled));
+}
+
+pub fn scroll_for_measure() {
+    with_console(|console| console.scroll_for_measure());
 }
 
 pub fn with_console<F: FnOnce(&mut Console)>(f: F) {
@@ -131,6 +191,39 @@ pub fn with_console<F: FnOnce(&mut Console)>(f: F) {
 pub fn print_fmt(args: fmt::Arguments) {
     with_console(|console| {
         let _ = console.write_fmt(args);
+    });
+}
+
+fn console_window_ready() -> bool {
+    unsafe { (*addr_of_mut!(CONSOLE_WINDOW)).is_some() }
+}
+
+fn console_window_id() -> usize {
+    unsafe { (*addr_of_mut!(CONSOLE_WINDOW)).unwrap_or(0) }
+}
+
+fn refresh_console() {
+    let id = console_window_id();
+    layer::with_layers(|layers| {
+        let layer = layers.layer_mut(id);
+        let x = layer.x;
+        let y = layer.y;
+        let w = layer.window.width() as i32;
+        let h = layer.window.height() as i32;
+        // layer の借用を終えてから描く。
+        let _ = layer;
+        layers.draw_rect(x, y, w, h);
+    });
+}
+
+fn refresh_cell(x: u32, y: u32) {
+    let id = console_window_id();
+    layer::with_layers(|layers| {
+        let layer = layers.layer_mut(id);
+        let screen_x = layer.x + x as i32;
+        let screen_y = layer.y + y as i32;
+        let _ = layer;
+        layers.draw_rect(screen_x, screen_y, FONT_WIDTH as i32, FONT_HEIGHT as i32);
     });
 }
 
@@ -180,4 +273,10 @@ macro_rules! log {
     ($level:expr, $($arg:tt)*) => {
         $crate::console::log_fmt($level, format_args!($($arg)*))
     };
+}
+
+// PixelWriter はフォント描画で使う。
+#[allow(dead_code)]
+fn _use_writer(writer: &mut dyn PixelWriter) {
+    let _ = writer.width();
 }

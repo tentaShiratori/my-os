@@ -1,6 +1,8 @@
-//! マウスカーソルの見た目と位置。背景色で消すので、タスクバーに重なると表示が崩れる。
+//! マウスカーソルの見た目。透明な画素の下は、重ね合わせで下のレイヤが見える。
 
 use crate::graphics;
+use crate::layer;
+use crate::window::Window;
 use common::PixelColor;
 
 pub const CURSOR_WIDTH: i32 = 12;
@@ -29,6 +31,9 @@ const CURSOR_SHAPE: [&str; 19] = [
     "       @@   ",
 ];
 
+/// カーソルの透明色。画面の他の色とぶつからない色にする。
+pub const TRANSPARENT: PixelColor = PixelColor::new(1, 0, 1);
+
 #[derive(Clone, Copy)]
 pub struct Vector2D {
     pub x: i32,
@@ -41,58 +46,62 @@ impl Vector2D {
     }
 }
 
+/// カーソル用のウィンドウを作り、形を描く。
+pub fn make_cursor_window() -> Window {
+    let mut window = Window::new(
+        CURSOR_WIDTH as u32,
+        CURSOR_HEIGHT as u32,
+        graphics::pixel_format(),
+    );
+    window.set_transparent(TRANSPARENT);
+    window.fill(TRANSPARENT);
+
+    let mut y = 0;
+    while y < CURSOR_HEIGHT {
+        let row = CURSOR_SHAPE[y as usize].as_bytes();
+        let mut x = 0;
+        while x < CURSOR_WIDTH {
+            let pixel = row[x as usize];
+            if pixel == b'@' {
+                window_write(&mut window, x, y, PixelColor::new(0, 0, 0));
+            } else if pixel == b'.' {
+                window_write(&mut window, x, y, PixelColor::new(255, 255, 255));
+            }
+            x += 1;
+        }
+        y += 1;
+    }
+    window
+}
+
+fn window_write(window: &mut Window, x: i32, y: i32, color: PixelColor) {
+    use common::PixelWriter;
+    window.write_pixel(x as u32, y as u32, color);
+}
+
 pub struct MouseCursor {
     pub pos: Vector2D,
-    desktop: PixelColor,
+    layer_id: usize,
 }
 
 impl MouseCursor {
-    pub fn new(pos: Vector2D, desktop: PixelColor) -> Self {
-        Self { pos, desktop }
-    }
-
-    pub fn draw(&self) {
-        draw_shape(self.pos, false, self.desktop);
-    }
-
-    pub fn erase(&self) {
-        draw_shape(self.pos, true, self.desktop);
+    pub fn new(pos: Vector2D, layer_id: usize) -> Self {
+        Self { pos, layer_id }
     }
 
     pub fn move_by(&mut self, dx: i32, dy: i32, screen_w: i32, screen_h: i32) {
-        self.erase();
+        let old_x = self.pos.x;
+        let old_y = self.pos.y;
         self.pos.x = clamp(self.pos.x + dx, 0, screen_w - 1);
         self.pos.y = clamp(self.pos.y + dy, 0, screen_h - 1);
-        self.draw();
-    }
-}
 
-fn draw_shape(pos: Vector2D, erase: bool, desktop: PixelColor) {
-    graphics::with_writer(|writer| {
-        let mut y = 0;
-        while y < CURSOR_HEIGHT {
-            let row = CURSOR_SHAPE[y as usize].as_bytes();
-            let mut x = 0;
-            while x < CURSOR_WIDTH {
-                let px = pos.x + x;
-                let py = pos.y + y;
-                if px >= 0 && py >= 0 {
-                    let pixel = row[x as usize];
-                    if erase {
-                        if pixel != b' ' {
-                            writer.write_pixel(px as u32, py as u32, desktop);
-                        }
-                    } else if pixel == b'@' {
-                        writer.write_pixel(px as u32, py as u32, PixelColor::new(0, 0, 0));
-                    } else if pixel == b'.' {
-                        writer.write_pixel(px as u32, py as u32, PixelColor::new(255, 255, 255));
-                    }
-                }
-                x += 1;
-            }
-            y += 1;
-        }
-    });
+        layer::with_layers(|layers| {
+            layers.move_to(self.layer_id, self.pos.x, self.pos.y);
+            // 古い位置と新しい位置の両方を描き直す。下のレイヤが戻る。
+            layers.draw_rect(old_x, old_y, CURSOR_WIDTH, CURSOR_HEIGHT);
+            layers.draw_rect(self.pos.x, self.pos.y, CURSOR_WIDTH, CURSOR_HEIGHT);
+        });
+    }
 }
 
 fn clamp(value: i32, min: i32, max: i32) -> i32 {

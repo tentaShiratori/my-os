@@ -1,0 +1,26 @@
+# 開発用ツールと、ビルド・起動の短い手順。
+# Rust は mise で入れる。QEMU と UEFI ファームウェアは OS 側で入れる。
+
+min_version = "2026.7.18"
+
+[tools]
+rust = { version = "1.95.0", targets = ["x86_64-unknown-uefi", "x86_64-unknown-none"] }
+
+[tasks.build]
+description = "ブートローダとカーネルを release ビルドする"
+run = [
+  "cargo build --release -p bootloader --target x86_64-unknown-uefi",
+  "cargo build --release -p kernel --target x86_64-unknown-none",
+]
+
+[tasks.image]
+description = "ビルドして、起動用の esp フォルダを用意する"
+depends = ["build"]
+run = "./scripts/make-image.sh"
+run_windows = "powershell -NoProfile -ExecutionPolicy Bypass -File ./scripts/make-image.ps1"
+
+[tasks.run]
+description = "esp を用意して QEMU で起動する"
+depends = ["image"]
+run = "./scripts/run-qemu.sh"
+run_windows = "powershell -NoProfile -ExecutionPolicy Bypass -File ./scripts/run-qemu.ps1"

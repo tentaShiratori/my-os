@@ -73,6 +73,7 @@ find_ovmf_vars_template() {
     "$code_dir/OVMF_VARS_4M.fd" \
     "$code_dir/OVMF_VARS.fd" \
     "$code_dir/edk2-i386-vars.fd" \
+    "$code_dir/edk2-x86_64-vars.fd" \
     /usr/share/OVMF/OVMF_VARS_4M.fd \
     /usr/share/OVMF/OVMF_VARS.fd \
     /usr/share/edk2/ovmf/OVMF_VARS.fd \
@@ -98,6 +99,7 @@ else
     echo "変数ファイルの雛形が無く、qemu-img も見つかりません。" >&2
     exit 1
   }
+  echo "変数ファイルの雛形が無いので、qemu-img で edk2-vars.fd を作ります。"
   "$qemu_img" create -f raw "$vars_file" 540672 >/dev/null
 fi
 

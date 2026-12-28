@@ -91,13 +91,25 @@ function Find-OvmfVarsTemplate {
         $pairedPath = Join-Path $codeDir $pairedName
     }
 
-    return Find-FirstExisting @(
+    $found = Find-FirstExisting @(
         $env:OVMF_VARS,
         $pairedPath,
         (Join-Path $shareDir "edk2-i386-vars.fd"),
         (Join-Path $shareDir "edk2-x86_64-vars.fd"),
         (Join-Path $shareDir "OVMF_VARS.fd")
     )
+    if ($found) {
+        return $found
+    }
+
+    if (Test-Path -LiteralPath $shareDir -PathType Container) {
+        $extra = Get-ChildItem -LiteralPath $shareDir -Filter "*vars*.fd" -File -ErrorAction SilentlyContinue |
+            Select-Object -First 1
+        if ($extra) {
+            return $extra.FullName
+        }
+    }
+    return $null
 }
 
 $qemu = Find-Qemu
@@ -117,8 +129,9 @@ if ($varsTemplate) {
 } else {
     $qemuImg = Find-QemuImg -QemuPath $qemu
     if (-not $qemuImg) {
-        Write-Error "変数ファイルの雛形が無く、qemu-img も見つかりません。"
+        Write-Error "変数ファイルの雛形が無く、qemu-img も見つかりません。Windows の QEMU では edk2-i386-vars.fd が同梱されていないことがあります。"
     }
+    Write-Host "変数ファイルの雛形が無いので、qemu-img で edk2-vars.fd を作ります。"
     & $qemuImg create -f raw $varsFile 540672 | Out-Null
 }
 

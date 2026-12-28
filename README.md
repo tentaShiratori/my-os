@@ -47,7 +47,7 @@ mise run run
 
 `mise install` が Rust 1.95.0 と、`x86_64-unknown-uefi` / `x86_64-unknown-none` を入れます。`mise run build` はブートローダとカーネルを作ります。`mise run run` は `esp/EFI/BOOT/BOOTX64.EFI` と `esp/kernel.elf` を置いてから QEMU を起動します。起動ディスクだけ欲しいときは `mise run image` です。
 
-QEMU の場所は自動で探します。Windows では PATH に無くても、`C:\Program Files\qemu\qemu-system-x86_64.exe` を見ます。見つからないときは、環境変数 `QEMU` と `OVMF_CODE` にパスを入れてください。変数ファイルの雛形が無いときは、`qemu-img create -f raw edk2-vars.fd 540672` と同じ大きさのファイルを作ります。
+QEMU の場所は自動で探します。Windows では PATH に無くても、`C:\Program Files\qemu\qemu-system-x86_64.exe` を見ます。見つからないときは、環境変数 `QEMU` と `OVMF_CODE` にパスを入れてください。Windows の QEMU には `edk2-x86_64-code.fd` があっても、変数ファイルの雛形 `edk2-i386-vars.fd` が無いことがあります。そのときは `mise run run` が `qemu-img create -f raw edk2-vars.fd 540672` で書き込み用の変数ファイルを作ります。
 
 第 6 章以降の USB マウス用に、起動時は常に `-device qemu-xhci,id=xhci -device usb-mouse,bus=xhci.0` を付けます。
 
@@ -103,14 +103,20 @@ esp\
 
 ## QEMU で実行
 
-QEMU と EDK2 ファームウェアの場所は、インストール先に合わせて変えてください。よくある場所の例です。
+`mise run run` を使うのが簡単です。手で起動する場合は、QEMU と EDK2 ファームウェアの場所をインストール先に合わせて変えてください。
 
-UEFI は、読み取り専用のファームウェア本体と、書き込み可能な変数ファイルの組で動きます。変数ファイルは毎回コピーして使います。
+UEFI は、読み取り専用のファームウェア本体と、書き込み可能な変数ファイルの組で動きます。変数ファイルは起動のたびに用意します。Windows の QEMU には `edk2-i386-vars.fd` が無いことがあるので、その場合は `qemu-img` で作ります。
 
 ```powershell
-$qemu = "C:\Program Files\qemu\qemu-system-x86_64.exe"
-$ovmfCode = "C:\Program Files\qemu\share\edk2-x86_64-code.fd"
-Copy-Item "C:\Program Files\qemu\share\edk2-i386-vars.fd" .\edk2-vars.fd -Force
+$qemuDir = "C:\Program Files\qemu"
+$qemu = Join-Path $qemuDir "qemu-system-x86_64.exe"
+$ovmfCode = Join-Path $qemuDir "share\edk2-x86_64-code.fd"
+$varsTemplate = Join-Path $qemuDir "share\edk2-i386-vars.fd"
+if (Test-Path $varsTemplate) {
+  Copy-Item $varsTemplate .\edk2-vars.fd -Force
+} else {
+  & (Join-Path $qemuDir "qemu-img.exe") create -f raw .\edk2-vars.fd 540672
+}
 
 & $qemu `
   -machine q35 `

@@ -82,10 +82,10 @@ unsafe fn boot(
     ((*boot_services).free_pool)(kernel_bytes as *mut c_void);
 
     console.write_ascii("Getting memory map...\r\n");
-    let memory_map = obtain_memory_map(boot_services)?;
+    let mut memory_map = obtain_memory_map(boot_services)?;
 
     console.write_ascii("Exiting boot services...\r\n");
-    exit_boot_services(image_handle, boot_services, &memory_map)?;
+    exit_boot_services(image_handle, boot_services, &mut memory_map)?;
 
     // ここから先はブートサービスも ConOut も使えない。
     // メモリマップのバッファは AllocatePool したまま残し、カーネルへ渡す。
@@ -160,7 +160,7 @@ unsafe fn obtain_memory_map(
         return Err("GetMemoryMap failed");
     }
 
-    // bytes には確保した容量を入れる。ExitBootServices 直前の再取得でも同じバッファを使う。
+    // bytes には、まず確保した容量を入れる。成功した ExitBootServices の直前に、実際のサイズへ更新する。
     let _ = current_size;
     Ok(MemoryMap {
         buffer: buffer as *const u8,
@@ -174,15 +174,16 @@ unsafe fn obtain_memory_map(
 unsafe fn exit_boot_services(
     image_handle: efi::Handle,
     boot_services: *mut efi::BootServices,
-    memory_map: &MemoryMap,
+    memory_map: &mut MemoryMap,
 ) -> Result<(), &'static str> {
     let mut map_key = 0usize;
     let mut descriptor_size = memory_map.descriptor_size;
     let mut descriptor_version = 0u32;
+    let capacity = memory_map.bytes;
 
     // ExitBootServices の直前にマップを取り、そのキーを渡す。
     for _ in 0..8 {
-        let mut current_size = memory_map.bytes;
+        let mut current_size = capacity;
         let status = ((*boot_services).get_memory_map)(
             &mut current_size,
             memory_map.buffer as *mut efi::MemoryDescriptor,
@@ -196,6 +197,9 @@ unsafe fn exit_boot_services(
 
         let status = ((*boot_services).exit_boot_services)(image_handle, map_key);
         if !status.is_error() {
+            // 成功したときの実際のサイズをカーネルへ渡す。
+            memory_map.bytes = current_size;
+            memory_map.descriptor_size = descriptor_size;
             return Ok(());
         }
     }

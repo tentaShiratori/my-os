@@ -4,6 +4,7 @@ SECTIONS
 {
     /* QEMU のメモリマップでは、1MiB 付近が空きメモリになりやすい。 */
     . = 1M;
+    kernel_start = .;
 
     .text : {
         *(.text .text.*)
@@ -21,4 +22,6 @@ SECTIONS
         *(.bss .bss.*)
         *(COMMON)
     }
+
+    kernel_end = .;
 }

@@ -52,6 +52,11 @@ impl PixelColor {
 ///
 /// C++ の仮想関数と同じ役割を、Rust ではトレイトで表す。
 /// 呼び出し側は RGB か BGR かを気にせず、`write_pixel` だけを呼べばよい。
+///
+/// C++ では、オブジェクトの先頭に vtable へのポインタが置かれ、仮想関数呼び出しのたびにそれを辿る。
+/// Rust のトレイトオブジェクト（`&mut dyn PixelWriter`）も、データへのポインタと vtable へのポインタの組だが、
+/// vtable はオブジェクトの中ではなく、コンパイラが型ごとに用意した静的な表にある。
+/// ヒープがまだ無いので、書き込み役の実体は呼び出し側の変数か静的領域に置く。
 pub trait PixelWriter {
     fn write_pixel(&mut self, x: u32, y: u32, color: PixelColor);
     fn width(&self) -> u32;

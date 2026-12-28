@@ -17,6 +17,40 @@ UEFI の型と定数には [r-efi](https://crates.io/crates/r-efi) を使いま�
 4. UEFI のブートサービスを終了する
 5. カーネルがオレンジの矩形を描いて停止する
 
+## mise で準備・ビルド・実行
+
+Rust の版とビルド対象は [mise](https://mise.jdx.dev/) で揃えます。QEMU と UEFI ファームウェアは mise では入らないので、OS 側で入れます。
+
+### 入れるもの
+
+mise:
+
+- Windows: PowerShell で `irm https://mise.run/powershell | iex`
+- Linux: `curl -fsSL https://mise.run | sh`
+
+QEMU とファームウェア:
+
+- Windows: `winget install --id SoftwareFreedomConservancy.QEMU --exact`
+- Debian / Ubuntu: `sudo apt install qemu-system-x86 qemu-utils ovmf`
+
+Windows では、Rust の MSVC ツールチェーン用に Visual Studio の C++ ビルドツールも入れてください。Linux では、カーネルのリンクに `gcc` が必要です。
+
+### 使い方
+
+リポジトリのフォルダで実行します。
+
+```text
+mise install
+mise run build
+mise run run
+```
+
+`mise install` が Rust 1.95.0 と、`x86_64-unknown-uefi` / `x86_64-unknown-none` を入れます。`mise run build` はブートローダとカーネルを作ります。`mise run run` は `esp/EFI/BOOT/BOOTX64.EFI` と `esp/kernel.elf` を置いてから QEMU を起動します。起動ディスクだけ欲しいときは `mise run image` です。
+
+QEMU の場所は自動で探します。Windows では PATH に無くても、`C:\Program Files\qemu\qemu-system-x86_64.exe` を見ます。見つからないときは、環境変数 `QEMU` と `OVMF_CODE` にパスを入れてください。変数ファイルの雛形が無いときは、`qemu-img create -f raw edk2-vars.fd 540672` と同じ大きさのファイルを作ります。
+
+第 6 章以降の USB マウス用に、起動時は常に `-device qemu-xhci,id=xhci -device usb-mouse,bus=xhci.0` を付けます。
+
 ## 必要なもの（Windows）
 
 - [Rust](https://rustup.rs/)（MSVC ツールチェーン）
@@ -135,3 +169,5 @@ FAT のディスクイメージを自分で作る場合も、配置は同じで�
 - `kernel/linker.ld` … カーネルを 1MiB 付近へ配置する
 - `common/src/lib.rs` … フレームバッファ情報とピクセル描画
 - `docs/uefi-and-r-efi.md` … EDK II とは何か、r-efi を使う判断
+- `mise.toml` … Rust の版と、ビルド・起動の mise タスク
+- `scripts/` … 起動ディスクの用意と、QEMU / ファームウェアの場所探し

@@ -2,7 +2,7 @@
 
 この文書は、UEFI のメモリマップが何を表すかと、my-os のブートローダがそれを取得してカーネルへ渡す手順を説明する学習用のメモです。
 
-いまの `main` に入っているのは、第 4 章相当の内容です。ブートローダは [`bootloader/src/main.rs`](../bootloader/src/main.rs) でメモリマップを取り、[`common/src/lib.rs`](../common/src/lib.rs) の `MemoryMap` としてカーネルへ渡します。第 5 章の実装は、未マージのブランチ `cursor/chapter5-console-ef4c` にあります。この文書で第 5 章のカーネル表示に触れるときは、そのブランチの話だと明記します。
+いまの `main` に入っているのは、第 5 章相当の内容です。ブートローダは [`bootloader/src/main.rs`](../bootloader/src/main.rs) でメモリマップを取り、[`common/src/lib.rs`](../common/src/lib.rs) の `MemoryMap` としてカーネルへ渡します。第 5 章のカーネルは、受け取った `bytes` と `descriptor_size` をコンソールへ出します。第 6 章の実装は、未マージのブランチ `cursor/chapter6-mouse-pci-ef4c` にあります。
 
 メモリマップは、物理メモリのどのアドレス範囲が空いていて、どの範囲が何に使われているかを示す一覧です。カーネルはこれを見て、自由に使えるメモリを判断します。`ExitBootServices` の後は UEFI から取得できなくなるため、ブートローダが事前に取得してカーネルに渡します。
 
@@ -59,8 +59,8 @@ pub struct MemoryMap {
 
 現在の `MemoryMap.bytes` には、実際に書き込まれたメモリマップのサイズではなく、余裕分を含めたバッファの確保サイズが入っています。`obtain_memory_map` は、`bytes: map_size` として、8 件分の余裕を足したあとの値を渡しています。
 
-第 5 章のブランチ `cursor/chapter5-console-ef4c` のカーネルが表示する `bytes=` も、この値です。この表示は、未マージの第 5 章ブランチの話です。いまの `main` のカーネルは、受け取ったメモリマップを変数に取るだけで、画面には出していません。
+いまの `main` のカーネルは、[`kernel/src/main.rs`](../kernel/src/main.rs) で `memory map: bytes={} descriptor_size={}` と表示します。この `bytes=` も、確保サイズです。
 
 このまま `bytes / descriptor_size` 件を読むと、末尾の無効なデータまで読んでしまいます。確保サイズは実際の書き込みサイズより大きいので、割り算の件数も多くなります。カーネルで一覧を使う前に、`ExitBootServices` が成功したときの実際のサイズ（`current_size`）を保存するように直す必要があります。
 
-現時点のカーネルは、メモリマップをメモリの割り当てにはまだ使っていません。いまの `main` でも、第 5 章のブランチでも、受け取った一覧から空き領域を選ぶ処理はありません。
+現時点のカーネルは、メモリマップをメモリの割り当てにはまだ使っていません。いまの `main` のカーネルは、受け取った `bytes` と `descriptor_size` を表示するだけで、一覧から空き領域を選ぶ処理はありません。未マージの第 6 章ブランチ `cursor/chapter6-mouse-pci-ef4c` でも、メモリマップは割り当てに使っていません。

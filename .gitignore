@@ -1,0 +1,6 @@
+/target
+/esp
+/disk.img
+/edk2-vars.fd
+*.ppm
+*.fd

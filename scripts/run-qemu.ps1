@@ -104,6 +104,12 @@ function Find-OvmfVarsTemplate {
 
     if (Test-Path -LiteralPath $shareDir -PathType Container) {
         $extra = Get-ChildItem -LiteralPath $shareDir -Filter "*vars*.fd" -File -ErrorAction SilentlyContinue |
+            Where-Object {
+                $name = $_.Name
+                $isOtherArch = $name -match '(?i)(aarch64|arm64|riscv|loongarch)'
+                $isX86 = $name -match '(?i)(i386|x86[_-]?64|x64|OVMF[_-]?VARS)'
+                $isX86 -and -not $isOtherArch
+            } |
             Select-Object -First 1
         if ($extra) {
             return $extra.FullName

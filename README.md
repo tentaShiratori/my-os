@@ -35,6 +35,8 @@ QEMU とファームウェア:
 
 Windows では、Rust の MSVC ツールチェーン用に Visual Studio の C++ ビルドツールも入れてください。Linux では、カーネルのリンクに `gcc` が必要です。
 
+Windows の `mise run image` と `mise run run` は、`.ps1` を PowerShell 7（`pwsh`）で実行します。`pwsh` が入っていない場合は入れてください。
+
 ### 使い方
 
 リポジトリのフォルダで実行します。
@@ -54,6 +56,7 @@ QEMU の場所は自動で探します。Windows では PATH に無くても、`
 ## 必要なもの（Windows）
 
 - [Rust](https://rustup.rs/)（MSVC ツールチェーン）
+- [PowerShell 7](https://learn.microsoft.com/powershell/scripting/install/installing-powershell-on-windows)（`pwsh`）
 - [QEMU for Windows](https://www.qemu.org/download/#windows)
 - UEFI ファームウェア（OVMF / EDK2）。QEMU の Windows インストーラに `edk2-x86_64-code.fd` が同梱されていることが多いです
 

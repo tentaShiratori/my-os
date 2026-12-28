@@ -139,6 +139,124 @@ pub fn enable_bus_master(device: &PciDevice) {
     write_config(device.bus, device.device, device.function, 0x04, command);
 }
 
+/// MSI で、指定した Local APIC へ固定のベクタ番号を送るよう設定する。
+/// MSI が無い機器（QEMU の qemu-xhci など）では MSI-X を使う。
+///
+/// Message Address の基準は 0xfee00000。Destination ID はビット 19:12。
+/// Message Data の下位 8 ビットがベクタ番号。
+pub fn configure_msi_fixed(device: &PciDevice, apic_id: u8, vector: u8) -> Result<(), &'static str> {
+    let msg_addr = 0xfee0_0000u32 | ((apic_id as u32) << 12);
+    // レベルトリガ、固定配送。下位8ビットがベクタ。
+    let msg_data = 0xc000u32 | (vector as u32);
+
+    if let Some(cap) = find_capability(device, 0x05) {
+        configure_msi(device, cap, msg_addr, msg_data);
+    } else if let Some(cap) = find_capability(device, 0x11) {
+        configure_msix(device, cap, msg_addr, msg_data)?;
+    } else {
+        return Err("MSI capability not found");
+    }
+
+    // 従来のピン割り込みは止める。
+    let mut command = read_config(device.bus, device.device, device.function, 0x04);
+    command |= 1 << 10;
+    write_config(device.bus, device.device, device.function, 0x04, command);
+    Ok(())
+}
+
+fn configure_msi(device: &PciDevice, cap: u8, msg_addr: u32, msg_data: u32) {
+    let header = read_config(device.bus, device.device, device.function, cap);
+    let control = (header >> 16) as u16;
+    let is_64bit = control & (1 << 7) != 0;
+
+    write_config(device.bus, device.device, device.function, cap + 4, msg_addr);
+    let data_offset = if is_64bit {
+        write_config(device.bus, device.device, device.function, cap + 8, 0);
+        cap + 12
+    } else {
+        cap + 8
+    };
+    write_config(
+        device.bus,
+        device.device,
+        device.function,
+        data_offset,
+        msg_data,
+    );
+
+    // 使うベクタは1本。MSI Enable を立てる。
+    let mut new_control = control & !(0b111 << 4);
+    new_control |= 1;
+    let new_header = (header & 0x0000_ffff) | ((new_control as u32) << 16);
+    write_config(device.bus, device.device, device.function, cap, new_header);
+}
+
+/// MSI-X の表は BAR 上のメモリにある。先頭の1件だけを使う。
+fn configure_msix(
+    device: &PciDevice,
+    cap: u8,
+    msg_addr: u32,
+    msg_data: u32,
+) -> Result<(), &'static str> {
+    let table = read_config(device.bus, device.device, device.function, cap + 4);
+    let bir = (table & 0x7) as u8;
+    let offset = (table & !0x7) as u64;
+    let bar = read_bar(device, bir)?;
+    let entry = bar + offset;
+
+    unsafe {
+        core::ptr::write_volatile(entry as *mut u32, msg_addr);
+        core::ptr::write_volatile((entry + 4) as *mut u32, 0);
+        core::ptr::write_volatile((entry + 8) as *mut u32, msg_data);
+        // ビット0が 0 なら、このベクタのマスクを外す。
+        core::ptr::write_volatile((entry + 12) as *mut u32, 0);
+    }
+
+    let header = read_config(device.bus, device.device, device.function, cap);
+    let mut control = (header >> 16) as u16;
+    control |= 1 << 15; // MSI-X Enable
+    control &= !(1 << 14); // Function Mask を外す
+    let new_header = (header & 0x0000_ffff) | ((control as u32) << 16);
+    write_config(device.bus, device.device, device.function, cap, new_header);
+    Ok(())
+}
+
+fn read_bar(device: &PciDevice, index: u8) -> Result<u64, &'static str> {
+    if index > 5 {
+        return Err("invalid BAR index");
+    }
+    let offset = 0x10 + index * 4;
+    let bar = read_config(device.bus, device.device, device.function, offset);
+    let mut addr = (bar & !0x0f) as u64;
+    if bar & 0x06 == 0x04 {
+        if index >= 5 {
+            return Err("invalid 64-bit BAR");
+        }
+        let high = read_config(device.bus, device.device, device.function, offset + 4);
+        addr |= (high as u64) << 32;
+    }
+    Ok(addr)
+}
+
+fn find_capability(device: &PciDevice, cap_id: u8) -> Option<u8> {
+    let status = (read_config(device.bus, device.device, device.function, 0x04) >> 16) as u16;
+    if status & (1 << 4) == 0 {
+        return None;
+    }
+
+    let mut addr = (read_config(device.bus, device.device, device.function, 0x34) & 0xff) as u8;
+    let mut hops = 0;
+    while addr >= 0x40 && hops < 48 {
+        let header = read_config(device.bus, device.device, device.function, addr);
+        if (header & 0xff) as u8 == cap_id {
+            return Some(addr);
+        }
+        addr = ((header >> 8) & 0xff) as u8;
+        hops += 1;
+    }
+    None
+}
+
 /// Intel 機では、EHCI 側に残っているポートを xHCI へ切り替えることがある。
 pub fn switch_intel_ehci_to_xhci(device: &PciDevice) {
     if device.vendor_id != 0x8086 {

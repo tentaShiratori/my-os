@@ -1,4 +1,4 @@
-//! 学習用の小さな xHCI ドライバ。割り込みは使わず、イベントリングをポーリングする。
+//! 学習用の小さな xHCI ドライバ。初期化中はポーリングし、その後は割り込みでイベントを受け取る。
 //!
 //! 既存クレートはヒープや USB スタック全体を前提にしやすいので、
 //! qemu-xhci と USB マウスに必要な範囲だけを自前で実装する。
@@ -475,21 +475,37 @@ impl Xhc {
         self.ring_doorbell(self.slot_id, self.mouse_dci);
     }
 
-    /// マウスレポートが来ていれば (dx, dy) を返す。
-    pub fn poll_mouse(&mut self) -> Option<(i8, i8)> {
+    /// イベントリングからマウスレポートを1件取り出す。割り込みハンドラから呼ぶ。
+    pub fn take_mouse_report(&mut self) -> Option<(i8, i8)> {
         if !self.mouse_ready {
             return None;
         }
-        let event = self.peek_event()?;
-        if trb_type(event) != TRB_TRANSFER_EVENT {
+        loop {
+            let event = self.peek_event()?;
             self.advance_event();
-            return None;
+            if trb_type(event) != TRB_TRANSFER_EVENT {
+                continue;
+            }
+            let dx = self.report.0[1] as i8;
+            let dy = self.report.0[2] as i8;
+            self.queue_mouse_transfer();
+            return Some((dx, dy));
         }
-        self.advance_event();
-        let dx = self.report.0[1] as i8;
-        let dy = self.report.0[2] as i8;
-        self.queue_mouse_transfer();
-        Some((dx, dy))
+    }
+
+    /// xHCI 側の割り込みを許可する。MSI の設定後に呼ぶ。
+    pub fn enable_interrupt(&mut self) {
+        let cap_length = (self.read_cap(0x00) & 0xff) as u64;
+        let op = self.mmio + cap_length;
+        let cmd = self.read_op(op, 0x00);
+        // USBCMD.INTE
+        self.write_op(op, 0x00, cmd | (1 << 2));
+
+        let rtsoff = self.read_cap(0x18) as u64;
+        let interrupter = self.mmio + rtsoff + 0x20;
+        let iman = self.read_rt(interrupter, 0x00);
+        // IMAN.IE を立て、IP は 1 を書いて落とす。
+        self.write_rt(interrupter, 0x00, iman | 0b11);
     }
 
     fn reset_port(&mut self, port: u8) -> Result<(), &'static str> {
@@ -583,6 +599,10 @@ impl Xhc {
     fn write_op64(&self, op: u64, offset: u64, value: u64) {
         self.write_op(op, offset, value as u32);
         self.write_op(op, offset + 4, (value >> 32) as u32);
+    }
+
+    fn read_rt(&self, interrupter: u64, offset: u64) -> u32 {
+        unsafe { ptr::read_volatile((interrupter + offset) as *const u32) }
     }
 
     fn write_rt(&self, interrupter: u64, offset: u64, value: u32) {

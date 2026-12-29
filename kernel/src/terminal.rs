@@ -283,9 +283,108 @@ fn execute_line(line: &[u8; LINE_MAX], len: usize) {
         ls();
         return;
     }
+    if cmd == b"cat" {
+        cat(&line[arg_start..len]);
+        return;
+    }
+    // 組み込みでなければ、同じ名前のファイルをアプリとして探す。
+    if run_app(line, len, cmd_end) {
+        return;
+    }
     print_str("no such command: ");
     print_bytes(cmd);
     newline();
+}
+
+fn cat(name: &[u8]) {
+    if name.is_empty() {
+        print_str("cat: need a file name");
+        newline();
+        return;
+    }
+    let text = unsafe { core::str::from_utf8_unchecked(name) };
+    match crate::fat::read_file(text) {
+        Some(bytes) => {
+            let mut i = 0;
+            while i < bytes.len() {
+                let c = bytes[i];
+                // 行の終わりの CR は、画面では改行として扱う。
+                if c == b'\r' {
+                    i += 1;
+                    continue;
+                }
+                if c == b'\n' {
+                    newline();
+                } else if c >= 0x20 && c <= 0x7e {
+                    put_char(c);
+                }
+                i += 1;
+            }
+            if term().cursor_x != 0 {
+                newline();
+            }
+        }
+        None => {
+            print_str("file not found: ");
+            print_bytes(name);
+            newline();
+        }
+    }
+}
+
+fn run_app(line: &[u8; LINE_MAX], len: usize, cmd_end: usize) -> bool {
+    let name = unsafe { core::str::from_utf8_unchecked(&line[..cmd_end]) };
+    let mut args: [&str; 32] = [""; 32];
+    let mut argc = 0usize;
+    let mut start = 0usize;
+    while start < len && argc < 32 {
+        while start < len && line[start] == b' ' {
+            start += 1;
+        }
+        if start >= len {
+            break;
+        }
+        let mut end = start;
+        while end < len && line[end] != b' ' {
+            end += 1;
+        }
+        args[argc] = unsafe { core::str::from_utf8_unchecked(&line[start..end]) };
+        argc += 1;
+        start = end;
+    }
+    match crate::app::run(name, &args[..argc]) {
+        Some(ret) => {
+            print_str("app exited. ret = ");
+            print_i32(ret);
+            newline();
+            true
+        }
+        None => false,
+    }
+}
+
+fn print_i32(value: i32) {
+    if value < 0 {
+        put_char(b'-');
+        print_u32((-(value as i64)) as u32);
+    } else {
+        print_u32(value as u32);
+    }
+}
+
+fn print_u32(mut value: u32) {
+    if value == 0 {
+        put_char(b'0');
+        return;
+    }
+    let mut buf = [0u8; 10];
+    let mut i = 10;
+    while value > 0 {
+        i -= 1;
+        buf[i] = b'0' + (value % 10) as u8;
+        value /= 10;
+    }
+    print_bytes(&buf[i..]);
 }
 
 fn ls() {

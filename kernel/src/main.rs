@@ -6,6 +6,7 @@
 extern crate alloc;
 
 mod acpi;
+mod app;
 mod console;
 mod fat;
 mod font;

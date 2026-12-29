@@ -7,10 +7,16 @@ min_version = "2026.7.18"
 rust = { version = "1.95.0", targets = ["x86_64-unknown-uefi", "x86_64-unknown-none"] }
 
 [tasks.build]
-description = "ブートローダとカーネルを release ビルドする"
+description = "ブートローダ、カーネル、アプリを release ビルドする"
 run = [
   "cargo build --release -p bootloader --target x86_64-unknown-uefi",
   "cargo build --release -p kernel --target x86_64-unknown-none",
+  "./scripts/build-apps.sh",
+]
+run_windows = [
+  "cargo build --release -p bootloader --target x86_64-unknown-uefi",
+  "cargo build --release -p kernel --target x86_64-unknown-none",
+  "pwsh -NoProfile -ExecutionPolicy Bypass -File ./scripts/build-apps.ps1",
 ]
 
 [tasks.image]
@@ -18,10 +24,12 @@ description = "ビルドして、起動用の esp フォルダと FAT32 の disk
 depends = ["build"]
 run = [
   "./scripts/make-image.sh",
+  "./scripts/build-apps.sh",
   "./scripts/make-disk.sh",
 ]
 run_windows = [
   "pwsh -NoProfile -ExecutionPolicy Bypass -File ./scripts/make-image.ps1",
+  "pwsh -NoProfile -ExecutionPolicy Bypass -File ./scripts/build-apps.ps1",
   "pwsh -NoProfile -ExecutionPolicy Bypass -File ./scripts/make-disk.ps1",
 ]
 

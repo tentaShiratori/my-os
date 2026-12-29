@@ -97,14 +97,9 @@ pub extern "sysv64" fn kernel_main_new_stack(
     // 0.5 秒ごとにカーソルを点滅させる。1 tick は 10 ミリ秒。
     timer::add_timer(timer::tick() + 50, BLINK_TIMER);
 
-    // xHCI の初期化は、タスクを用意したあとで行う。
+    // マウスのレイヤを用意したあとで、最初のターミナルタスクを作る。
     task::init();
-    // アプリの syscall はこのタスクのスタックで動く。描画で足りるよう広めに取る。
-    let terminal_task = task::new_task(terminal::task_entry, 64 * 1024, 1);
     task::new_task(idle_entry, 4096, 0);
-    terminal::set_task(terminal_task);
-    terminal::bind_layer_task(terminal::layer_id(), terminal_task);
-    terminal::start_live();
 
     match pci::find_xhci() {
         Some(device) => match setup_mouse_with_interrupt(&device) {
@@ -113,6 +108,12 @@ pub extern "sysv64" fn kernel_main_new_stack(
         },
         None => printk!("xHCI controller not found\n"),
     }
+
+    // アプリの syscall はこのタスクのスタックで動く。描画で足りるよう広めに取る。
+    let terminal_task = task::new_task(terminal::task_entry, 64 * 1024, 1);
+    terminal::set_task(terminal_task);
+    terminal::bind_layer_task(terminal::layer_id(), terminal_task);
+    terminal::start_live();
 
     interrupt::enable();
 
@@ -128,6 +129,7 @@ pub extern "sysv64" fn kernel_main_new_stack(
         match message {
             mainloop::Message::Mouse { dx, dy, buttons } => {
                 cursor.on_report(dx as i32, dy as i32, buttons, width as i32, height as i32);
+                terminal::sync_focus();
                 // つかんで動かしているあいだは、アプリへマウスを送らない。
                 if !cursor.dragging() {
                     send_mouse_to_app(
@@ -147,13 +149,6 @@ pub extern "sysv64" fn kernel_main_new_stack(
                 if value == BLINK_TIMER {
                     cursor_on = !cursor_on;
                     draw_text_box(&text, cursor_on);
-                    // 点滅の通知は、ターミナルのタスクへも渡す。
-                    task::send_message(
-                        terminal::task_id(),
-                        mainloop::Message::Timer {
-                            value: terminal::BLINK,
-                        },
-                    );
                     timer::add_timer(timer::tick() + 50, BLINK_TIMER);
                 }
             }
@@ -163,6 +158,10 @@ pub extern "sysv64" fn kernel_main_new_stack(
                 modifier,
                 press,
             } => {
+                // F2 のキーコードは 59。押したときだけ、新しいターミナルを作る。
+                if press && keycode == 59 {
+                    terminal::spawn_windowed();
+                }
                 let active = active_layer();
                 if active == Some(text_window_id()) {
                     if press {
@@ -192,11 +191,14 @@ pub extern "sysv64" fn kernel_main_new_stack(
             }
             mainloop::Message::WindowOp { from, op } => {
                 mainloop::run_window_op(op);
+                terminal::sync_focus();
                 task::send_message(from, mainloop::Message::Done);
             }
             mainloop::Message::Done => {}
             // マウスとアプリ用タイマは、窓の持ち主のタスクへ送る。メインでは使わない。
-            mainloop::Message::MouseMove { .. } | mainloop::Message::MouseButton { .. } => {}
+            mainloop::Message::MouseMove { .. }
+            | mainloop::Message::MouseButton { .. }
+            | mainloop::Message::WindowActive { .. } => {}
         }
     }
 }

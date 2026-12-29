@@ -27,24 +27,28 @@ pub fn run(name: &str, args: &[&str]) -> Option<i32> {
     let file = fat::read_file(name)?;
     // メッセージ待ちのあとで割り込みが止まっていると、アプリ中の割り込みも止まる。
     interrupt::enable();
-    if file.len() >= 4 && file[0] == 0x7f && file[1] == b'E' && file[2] == b'L' && file[3] == b'F' {
-        Some(run_elf(&file, args))
-    } else {
-        Some(run_raw(&file, args))
+    // ELF 以外はリング0で動いてしまうので、実行しない。
+    if file.len() < 4 || file[0] != 0x7f || file[1] != b'E' || file[2] != b'L' || file[3] != b'F' {
+        return Some(-1);
     }
-}
-
-fn run_raw(file: &[u8], args: &[&str]) -> i32 {
-    if paging::map_app_range(APP_BASE, file.len() as u64).is_err() {
-        return -1;
-    }
-    unsafe {
-        core::ptr::copy_nonoverlapping(file.as_ptr(), APP_BASE as *mut u8, file.len());
-    }
-    start_user(APP_BASE, args)
+    Some(run_elf(&file, args))
 }
 
 fn run_elf(file: &[u8], args: &[&str]) -> i32 {
+    let Ok(pml4) = paging::new_task_pml4() else {
+        return -1;
+    };
+    crate::task::set_current_cr3(pml4);
+    paging::load_cr3(pml4);
+    let ret = load_and_start(file, args);
+    paging::unmap_app();
+    crate::task::set_current_cr3(paging::os_pml4());
+    paging::reset_cr3();
+    crate::memory::free(pml4, 1);
+    ret
+}
+
+fn load_and_start(file: &[u8], args: &[&str]) -> i32 {
     if file.len() < 64 {
         return -1;
     }
@@ -126,7 +130,6 @@ fn start_user(entry: u64, args: &[&str]) -> i32 {
         core::ptr::addr_of_mut!(os_stack),
     );
     crate::task::set_os_stack_slot(0);
-    paging::unmap_app();
     ret
 }
 

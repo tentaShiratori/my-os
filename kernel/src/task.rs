@@ -17,7 +17,7 @@ use core::mem::offset_of;
 use core::ptr::addr_of_mut;
 
 const DEFAULT_STACK: usize = 4096;
-const MAX_TASKS: usize = 8;
+const MAX_TASKS: usize = 16;
 const QUEUE_SIZE: usize = 32;
 const LEVELS: usize = 4;
 /// タイマと xHCI の通知先。メインのタスク ID。
@@ -97,6 +97,8 @@ pub struct Task {
     messages: ArrayQueue<Message, QUEUE_SIZE>,
     /// CallApp が保存した、OS 側スタック位置へのポインタ。
     os_stack_slot: u64,
+    /// このタスクのアプリが使っているフレーム。
+    app_frames: Vec<u64>,
 }
 
 pub struct TaskManager {
@@ -127,6 +129,7 @@ pub fn init() {
             sleeping: false,
             messages: ArrayQueue::new(Message::zero()),
             os_stack_slot: 0,
+            app_frames: Vec::new(),
         };
         NEXT_ID = 2;
         let mut manager = TaskManager {
@@ -190,6 +193,7 @@ pub fn new_task(entry: extern "C" fn(), stack_size: usize, level: usize) -> u64 
                     sleeping: true,
                     messages: ArrayQueue::new(Message::zero()),
                     os_stack_slot: 0,
+                    app_frames: Vec::new(),
                 });
                 // 新規タスクは起床させて、実行できるようにする。
                 manager.tasks[index].sleeping = false;
@@ -198,6 +202,44 @@ pub fn new_task(entry: extern "C" fn(), stack_size: usize, level: usize) -> u64 
         }
     }
     id
+}
+
+/// いまのタスクの CR3 を覚える。切り替えで同じ表へ戻れるようにする。
+pub fn set_current_cr3(cr3: u64) {
+    unsafe {
+        if let Some(manager) = (*addr_of_mut!(MANAGER)).as_mut() {
+            let current = manager.current;
+            manager.tasks[current].context.cr3 = cr3;
+        }
+    }
+}
+
+/// アプリ用フレームを、いまのタスクへ覚える。入り切らなければ false。
+pub fn push_app_frame(frame: u64) -> bool {
+    unsafe {
+        let Some(manager) = (*addr_of_mut!(MANAGER)).as_mut() else {
+            return false;
+        };
+        let current = manager.current;
+        if manager.tasks[current].app_frames.len() >= paging::APP_FRAME_MAX {
+            return false;
+        }
+        manager.tasks[current].app_frames.push(frame);
+        true
+    }
+}
+
+/// いまのタスクが覚えたアプリ用フレームを返す。
+pub fn free_app_frames() {
+    unsafe {
+        let Some(manager) = (*addr_of_mut!(MANAGER)).as_mut() else {
+            return;
+        };
+        let current = manager.current;
+        while let Some(frame) = manager.tasks[current].app_frames.pop() {
+            crate::memory::free(frame, 1);
+        }
+    }
 }
 
 /// CallApp が、OS スタックの保存先をいまのタスクへ覚える。

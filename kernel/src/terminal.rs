@@ -29,17 +29,31 @@ static mut TASK_ID: u64 = 0;
 /// 起動直後の描画では、まだタスクが無いので画面への依頼をしない。
 static mut LIVE: bool = false;
 /// レイヤ番号から、キーを受け取るタスク番号。0 は「送らない」。
-static mut LAYER_TASK: [u64; 32] = [0; 32];
+static mut LAYER_TASK: [u64; 64] = [0; 64];
+const MAX_TERMS: usize = 6;
+static mut TERMS: [Terminal; MAX_TERMS] = [Terminal::new(); MAX_TERMS];
+static mut TERM_COUNT: usize = 0;
 
 pub fn set_layer(id: usize) {
     unsafe {
         LAYER_ID = id;
+        if TERM_COUNT == 0 {
+            TERMS[0] = Terminal::new();
+            TERMS[0].used = true;
+            TERMS[0].layer = id;
+            TERMS[0].windowed = true;
+            TERMS[0].focused = true;
+            TERM_COUNT = 1;
+        } else {
+            TERMS[0].layer = id;
+        }
     }
 }
 
 pub fn set_task(id: u64) {
     unsafe {
         TASK_ID = id;
+        TERMS[0].task = id;
     }
 }
 
@@ -48,7 +62,21 @@ pub fn task_id() -> u64 {
 }
 
 pub fn layer_id() -> usize {
+    let t = term();
+    if t.task != 0 || t.layer != 0 {
+        return t.layer;
+    }
     unsafe { LAYER_ID }
+}
+
+/// いまのタスクが受け持つターミナルの窓。窓が無ければ最初のターミナル。
+pub fn current_layer_id() -> usize {
+    let t = term();
+    if t.windowed {
+        t.layer
+    } else {
+        unsafe { LAYER_ID }
+    }
 }
 
 /// アプリの PutString。いまのターミナルへ書く。
@@ -67,7 +95,7 @@ pub fn write_app(bytes: &[u8]) {
 
 /// このレイヤがアクティブなとき、キーを渡すタスクを覚える。
 pub fn bind_layer_task(layer: usize, task: u64) {
-    if layer < 32 {
+    if layer < 64 {
         unsafe {
             LAYER_TASK[layer] = task;
         }
@@ -76,13 +104,14 @@ pub fn bind_layer_task(layer: usize, task: u64) {
 
 /// レイヤに対応するタスク。無ければ 0。
 pub fn task_for_layer(layer: usize) -> u64 {
-    if layer < 32 {
+    if layer < 64 {
         unsafe { LAYER_TASK[layer] }
     } else {
         0
     }
 }
 
+#[derive(Clone, Copy)]
 struct Terminal {
     cursor_x: u32,
     cursor_y: u32,
@@ -97,6 +126,16 @@ struct Terminal {
     /// 履歴をさかのぼる前の、打ちかけの行。
     draft: [u8; LINE_MAX],
     draft_len: usize,
+    layer: usize,
+    task: u64,
+    /// 窓を持つか。`noterm` は持たない。
+    windowed: bool,
+    /// いま選ばれているか。選ばれていない窓は点滅しない。
+    focused: bool,
+    used: bool,
+    /// `noterm` が起動時に流し込むコマンド。
+    command: [u8; LINE_MAX],
+    command_len: usize,
 }
 
 impl Terminal {
@@ -113,14 +152,30 @@ impl Terminal {
             history_index: 0,
             draft: [0; LINE_MAX],
             draft_len: 0,
+            layer: 0,
+            task: 0,
+            windowed: true,
+            focused: true,
+            used: false,
+            command: [0; LINE_MAX],
+            command_len: 0,
         }
     }
 }
 
-static mut TERM: Terminal = Terminal::new();
-
 fn term() -> &'static mut Terminal {
-    unsafe { &mut *core::ptr::addr_of_mut!(TERM) }
+    let id = task::current_id();
+    unsafe {
+        let mut i = 0;
+        while i < TERM_COUNT {
+            if TERMS[i].used && TERMS[i].task == id {
+                return &mut TERMS[i];
+            }
+            i += 1;
+        }
+        // 起動直後は、まだタスクが無いので最初のターミナルを使う。
+        &mut TERMS[0]
+    }
 }
 
 fn inner_x(cx: u32) -> u32 {
@@ -133,11 +188,13 @@ fn inner_y(cy: u32) -> u32 {
 
 /// 窓の中を黒く塗り、プロンプトとカーソルを置く。割り込みを止めたまま呼ぶ。
 pub fn draw_initial() {
-    let t = term();
-    t.cursor_x = 0;
-    t.cursor_y = 0;
-    t.cursor_on = true;
-    t.line_len = 0;
+    {
+        let t = term();
+        t.cursor_x = 0;
+        t.cursor_y = 0;
+        t.cursor_on = true;
+        t.line_len = 0;
+    }
     let id = layer_id();
     layer::with_layers(|layers| {
         let window = &mut layers.layer_mut(id).window;
@@ -156,9 +213,16 @@ pub fn start_live() {
 
 /// ターミナルのタスク。キーと点滅を受け取る。
 pub extern "C" fn task_entry() {
+    let windowed = term().windowed;
+    if windowed {
+        draw_prompt_screen();
+        arm_blink();
+    } else {
+        run_noterm_command();
+    }
     loop {
         if let Some((ascii, keycode, _, press)) = mainloop::take_pending_key() {
-            if press {
+            if press && term().windowed {
                 input_key(ascii, keycode);
             }
             continue;
@@ -167,15 +231,25 @@ pub extern "C" fn task_entry() {
             blink();
             continue;
         }
+        if let Some(active) = mainloop::take_pending_focus() {
+            set_focused(active);
+            continue;
+        }
         match task::receive_message() {
-            Message::Timer { value } if value == BLINK => blink(),
+            Message::Timer { value } if value == BLINK => {
+                blink();
+                if term().windowed {
+                    arm_blink();
+                }
+            }
+            Message::WindowActive { active } => set_focused(active),
             Message::Key {
                 ascii,
                 keycode,
                 press,
                 ..
             } => {
-                if press {
+                if press && term().windowed {
                     input_key(ascii, keycode);
                 }
             }
@@ -184,11 +258,165 @@ pub extern "C" fn task_entry() {
     }
 }
 
+fn arm_blink() {
+    crate::timer::add_timer_for(crate::timer::tick() + 50, BLINK, task::current_id());
+}
+
+fn draw_prompt_screen() {
+    let id = {
+        let t = term();
+        t.cursor_x = 0;
+        t.cursor_y = 0;
+        t.line_len = 0;
+        t.layer
+    };
+    layer::with_layers(|layers| {
+        let window = &mut layers.layer_mut(id).window;
+        window.fill_rect(4, 24, COLS * 8, ROWS * 16, window::rgb(0x000000));
+    });
+    print_prompt();
+    draw_cursor(true);
+    // 文字の矩形だけだと、塗った黒が画面へ出ない。窓全体を写す。
+    if unsafe { LIVE } {
+        mainloop::request_window(WindowOp::Draw { layer: id });
+    }
+}
+
+fn run_noterm_command() {
+    let t = term();
+    let len = t.command_len;
+    let mut i = 0;
+    while i < len {
+        let c = t.command[i];
+        input_key(c, 0);
+        i += 1;
+    }
+    input_key(b'\n', 0);
+}
+
+fn set_focused(active: bool) {
+    let t = term();
+    t.focused = active;
+    if !t.windowed {
+        return;
+    }
+    if active {
+        draw_cursor(true);
+    } else {
+        draw_cursor(false);
+    }
+    redraw_cursor_cell();
+}
+
 fn blink() {
     let t = term();
+    if !t.windowed || !t.focused {
+        if t.cursor_on {
+            draw_cursor(false);
+            redraw_cursor_cell();
+        }
+        return;
+    }
     t.cursor_on = !t.cursor_on;
     draw_cursor(t.cursor_on);
     redraw_cursor_cell();
+}
+
+/// F2 で、窓付きのターミナルを1つ増やす。
+pub fn spawn_windowed() {
+    let index = unsafe { TERM_COUNT };
+    if index >= MAX_TERMS {
+        return;
+    }
+    let format = crate::graphics::pixel_format();
+    let mut window = window::Window::new(WIDTH, HEIGHT, format);
+    window::draw_window(&mut window, "MikanTerm", false);
+    let x = 100 + (index as i32) * 28;
+    let y = 200 + (index as i32) * 24;
+    let mut layer_id = 0usize;
+    layer::with_layers(|layers| {
+        layer_id = layers.add_below_mouse(layer::Layer::new(window, x, y).with_title("MikanTerm"));
+        layers.set_draggable(layer_id, true);
+    });
+    unsafe {
+        TERMS[index] = Terminal::new();
+        TERMS[index].used = true;
+        TERMS[index].layer = layer_id;
+        TERMS[index].windowed = true;
+        TERMS[index].focused = true;
+        TERM_COUNT = index + 1;
+    }
+    // タスクが先に動き出すと、自分の窓を見つけられない。番号を先に書いてから起こす。
+    let enabled = crate::interrupt::enabled();
+    crate::interrupt::disable();
+    let task = task::new_task(task_entry, 64 * 1024, 1);
+    unsafe {
+        TERMS[index].task = task;
+    }
+    if enabled {
+        crate::interrupt::enable();
+    }
+    bind_layer_task(layer_id, task);
+    // F2 はメインのタスクで処理するので、自分で窓を手前へ出す。
+    layer::with_layers(|layers| {
+        layers.activate_clicked(layer_id, layer::mouse_layer());
+    });
+    sync_focus();
+}
+
+/// 窓を作らず、渡したコマンドだけを実行する。
+pub fn spawn_noterm(command: &[u8]) {
+    let index = unsafe { TERM_COUNT };
+    if index >= MAX_TERMS || command.is_empty() {
+        return;
+    }
+    unsafe {
+        TERMS[index] = Terminal::new();
+        TERMS[index].used = true;
+        TERMS[index].windowed = false;
+        TERMS[index].focused = false;
+        let mut n = command.len();
+        if n > LINE_MAX {
+            n = LINE_MAX;
+        }
+        let mut i = 0;
+        while i < n {
+            TERMS[index].command[i] = command[i];
+            i += 1;
+        }
+        TERMS[index].command_len = n;
+        TERM_COUNT = index + 1;
+    }
+    let enabled = crate::interrupt::enabled();
+    crate::interrupt::disable();
+    let task = task::new_task(task_entry, 64 * 1024, 1);
+    unsafe {
+        TERMS[index].task = task;
+    }
+    if enabled {
+        crate::interrupt::enable();
+    }
+}
+
+/// いま選ばれている窓に合わせて、各ターミナルへ選択状態を送る。
+pub fn sync_focus() {
+    let mut active = None;
+    layer::with_layers(|layers| {
+        active = layers.active_id();
+    });
+    unsafe {
+        let mut i = 0;
+        while i < TERM_COUNT {
+            if TERMS[i].used && TERMS[i].windowed && TERMS[i].task != 0 {
+                let want = active == Some(TERMS[i].layer);
+                if TERMS[i].focused != want {
+                    TERMS[i].focused = want;
+                    task::send_message(TERMS[i].task, Message::WindowActive { active: want });
+                }
+            }
+            i += 1;
+        }
+    }
 }
 
 fn input_key(ascii: u8, keycode: u8) {
@@ -310,6 +538,12 @@ fn execute_line(line: &[u8; LINE_MAX], len: usize) {
     }
     if cmd == b"cat" {
         cat(&line[arg_start..len]);
+        return;
+    }
+    if cmd == b"noterm" {
+        if arg_start < len {
+            spawn_noterm(&line[arg_start..len]);
+        }
         return;
     }
     // 組み込みでなければ、同じ名前のファイルをアプリとして探す。
@@ -518,11 +752,14 @@ fn print_bytes(bytes: &[u8]) {
 }
 
 fn put_char(c: u8) {
-    let t = term();
+    let (id, x, y) = {
+        let t = term();
+        if !t.windowed {
+            return;
+        }
+        (t.layer, inner_x(t.cursor_x), inner_y(t.cursor_y))
+    };
     erase_cursor();
-    let id = layer_id();
-    let x = inner_x(t.cursor_x);
-    let y = inner_y(t.cursor_y);
     crate::interrupt::disable();
     layer::with_layers(|layers| {
         layers.layer_mut(id).window.write_string(
@@ -536,9 +773,13 @@ fn put_char(c: u8) {
     });
     crate::interrupt::enable();
     request_rect(x, y, 8, 16);
-    t.cursor_x += 1;
-    if t.cursor_x >= COLS {
-        t.cursor_x = 0;
+    let wrap = {
+        let t = term();
+        t.cursor_x += 1;
+        t.cursor_x >= COLS
+    };
+    if wrap {
+        term().cursor_x = 0;
         newline();
     } else {
         draw_cursor(true);
@@ -548,6 +789,9 @@ fn put_char(c: u8) {
 
 fn newline() {
     let t = term();
+    if !t.windowed {
+        return;
+    }
     erase_cursor();
     t.cursor_x = 0;
     if t.cursor_y + 1 < ROWS {
@@ -655,6 +899,10 @@ fn erase_cursor() {
 
 fn draw_cursor(on: bool) {
     let t = term();
+    if !t.windowed {
+        t.cursor_on = false;
+        return;
+    }
     t.cursor_on = on;
     let id = layer_id();
     let x = inner_x(t.cursor_x);
@@ -680,7 +928,7 @@ fn redraw_cursor_cell() {
 }
 
 fn request_rect(x: u32, y: u32, w: u32, h: u32) {
-    if unsafe { !LIVE } {
+    if unsafe { !LIVE } || !term().windowed {
         return;
     }
     mainloop::request_window(WindowOp::DrawRect {

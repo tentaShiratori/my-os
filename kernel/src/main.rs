@@ -23,6 +23,7 @@ mod queue;
 mod segment;
 mod stack;
 mod task;
+mod terminal;
 mod timer;
 mod window;
 mod xhci;
@@ -89,10 +90,12 @@ pub extern "sysv64" fn kernel_main_new_stack(
     // xHCI の初期化は、タスクを用意したあとで行う。
     task::init();
     let task_b = task::new_task(task_b_entry, 8 * 1024, 2);
+    let terminal_task = task::new_task(terminal::task_entry, 4096, 1);
     task::new_task(idle_entry, 4096, 0);
     unsafe {
         TASK_B_ID = task_b;
     }
+    terminal::set_task(terminal_task);
 
     match pci::find_xhci() {
         Some(device) => match setup_mouse_with_interrupt(&device) {
@@ -118,22 +121,41 @@ pub extern "sysv64" fn kernel_main_new_stack(
                 if value == BLINK_TIMER {
                     cursor_on = !cursor_on;
                     draw_text_box(&text, cursor_on);
+                    // 点滅の通知は、ターミナルのタスクへも渡す。
+                    task::send_message(
+                        terminal::task_id(),
+                        mainloop::Message::Timer {
+                            value: terminal::BLINK,
+                        },
+                    );
                     timer::add_timer(timer::tick() + 50, BLINK_TIMER);
                 }
             }
             mainloop::Message::Key { ascii } => {
-                if ascii == b's' {
-                    task::sleep(task_b_id());
-                    printk!("Task B sleep\n");
-                } else if ascii == b'w' {
-                    task::wake(task_b_id());
-                    printk!("Task B wake\n");
-                } else {
+                let active = active_layer();
+                if active == Some(text_window_id()) {
                     text.input(ascii);
                     cursor_on = true;
                     draw_text_box(&text, cursor_on);
+                } else if active == Some(task_b_window_id()) {
+                    if ascii == b's' {
+                        task::sleep(task_b_id());
+                        printk!("Task B sleep\n");
+                    } else if ascii == b'w' {
+                        task::wake(task_b_id());
+                        printk!("Task B wake\n");
+                    } else {
+                        printk!("key {}\n", ascii as char);
+                    }
+                } else {
+                    printk!("key {}\n", ascii as char);
                 }
             }
+            mainloop::Message::WindowOp { from, op } => {
+                mainloop::run_window_op(op);
+                task::send_message(from, mainloop::Message::Done);
+            }
+            mainloop::Message::Done => {}
         }
     }
 }
@@ -143,6 +165,10 @@ extern "C" fn task_b_entry() {
     loop {
         count = count.wrapping_add(1);
         draw_task_b(count);
+        // 画面への写しはメインに頼み、終わるまで待つ。
+        mainloop::request_window(mainloop::WindowOp::Draw {
+            layer: task_b_window_id(),
+        });
     }
 }
 
@@ -161,16 +187,16 @@ fn draw_task_b(count: u64) {
     interrupt::disable();
     layer::with_layers(|layers| {
         let window = &mut layers.layer_mut(id).window;
-        window.fill_rect(24, 28, 8 * 12, 16, window::rgb(0xffffff));
+        // 内側は枠を除いた位置。左 4、上 24。
+        window.fill_rect(4, 24, 8 * 12, 16, window::rgb(0xffffff));
         window.write_string(
-            24,
+            8,
             28,
             text,
             window::rgb(0x000000),
             Some(window::rgb(0xffffff)),
             &font::FONT_UNSCII_16,
         );
-        layers.draw_id(id);
     });
     interrupt::enable();
 }
@@ -233,7 +259,7 @@ fn draw_text_box(text: &TextBox, cursor_on: bool) {
     let id = text_window_id();
     layer::with_layers(|layers| {
         let window = &mut layers.layer_mut(id).window;
-        window.fill_rect(8, 28, 144, 16, window::rgb(0xffffff));
+        window.fill_rect(4, 24, 152, 24, window::rgb(0xffffff));
         window.write_string(
             8,
             28,
@@ -388,6 +414,14 @@ fn task_b_window_id() -> usize {
     unsafe { TASK_B_WINDOW }
 }
 
+fn active_layer() -> Option<usize> {
+    let mut active = None;
+    layer::with_layers(|layers| {
+        active = layers.active_id();
+    });
+    active
+}
+
 fn setup_layers() {
     let (screen_w, screen_h) = graphics::screen_size();
     let format = graphics::pixel_format();
@@ -401,16 +435,19 @@ fn setup_layers() {
     console_window.fill(PixelColor::new(0, 0, 0));
 
     let mut main_window = Window::new(160, 68, format);
-    window::draw_window(&mut main_window, "Hello Window");
-    main_window.fill_rect(8, 28, 144, 32, window::rgb(0xffffff));
+    window::draw_window(&mut main_window, "Hello Window", false);
+    main_window.fill_rect(4, 24, 152, 40, window::rgb(0xffffff));
 
     let mut text_window = Window::new(160, 52, format);
-    window::draw_window(&mut text_window, "Text Box");
+    window::draw_window(&mut text_window, "Text Box", false);
     text_window.fill_rect(4, 24, 152, 24, window::rgb(0xffffff));
 
     let mut task_b_window = Window::new(160, 68, format);
-    window::draw_window(&mut task_b_window, "Task B");
-    task_b_window.fill_rect(8, 28, 144, 32, window::rgb(0xffffff));
+    window::draw_window(&mut task_b_window, "Task B", false);
+    task_b_window.fill_rect(4, 24, 152, 40, window::rgb(0xffffff));
+
+    let mut term_window = Window::new(terminal::WIDTH, terminal::HEIGHT, format);
+    window::draw_window(&mut term_window, "MikanTerm", false);
 
     let cursor_window = mouse::make_cursor_window();
 
@@ -418,13 +455,16 @@ fn setup_layers() {
     layer::with_layers(|layers| {
         layers.add(Layer::new(background, 0, 0));
         let console_id = layers.add(Layer::new(console_window, CONSOLE_X, CONSOLE_Y));
-        let main_id = layers.add(Layer::new(main_window, 80, 72));
+        let main_id = layers.add(Layer::new(main_window, 80, 72).with_title("Hello Window"));
         layers.set_draggable(main_id, true);
-        // テキストボックスは、マウスのすぐ下の最前面にする。
-        let text_id = layers.add(Layer::new(text_window, 280, 200));
+        let text_id = layers.add(Layer::new(text_window, 280, 200).with_title("Text Box"));
         layers.set_draggable(text_id, true);
-        let task_b_id = layers.add(Layer::new(task_b_window, 480, 120));
+        let task_b_id = layers.add(Layer::new(task_b_window, 480, 120).with_title("Task B"));
         layers.set_draggable(task_b_id, true);
+        let term_id = layers.add(
+            Layer::new(term_window, 100, 200).with_title("MikanTerm"),
+        );
+        layers.set_draggable(term_id, true);
         let mouse_id = layers.add(Layer::new(cursor_window, 200, 160));
         unsafe {
             MOUSE_LAYER = mouse_id;
@@ -432,7 +472,12 @@ fn setup_layers() {
             TEXT_WINDOW = text_id;
             TASK_B_WINDOW = task_b_id;
         }
+        terminal::set_layer(term_id);
         console::attach_window(console_id);
+    });
+    // ターミナルの初期描画は、割り込みを止めたまま行う。
+    terminal::draw_initial();
+    layer::with_layers(|layers| {
         layers.draw_all();
     });
 }

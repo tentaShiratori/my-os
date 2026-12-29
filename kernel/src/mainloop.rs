@@ -2,9 +2,25 @@
 //!
 //! ハンドラは待ち行列に積むだけにして、描画はメインのタスクで行う。
 //! 通知先はメイン（ID 1）。積んだあと、メインが眠っていれば起こす。
+//! ほかのタスクは、窓の移動や描画をメインへ頼み、終わるまで待つ。
 
 use crate::task;
 use crate::xhci;
+
+/// 窓への操作。座標は、移動なら画面、描画なら窓の左上から。
+#[derive(Clone, Copy)]
+pub enum WindowOp {
+    Move { layer: usize, x: i32, y: i32 },
+    MoveRel { layer: usize, dx: i32, dy: i32 },
+    Draw { layer: usize },
+    DrawRect {
+        layer: usize,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+    },
+}
 
 /// メインループが受け取る出来事。
 #[derive(Clone, Copy)]
@@ -14,6 +30,10 @@ pub enum Message {
     Timer { value: i64 },
     /// 新しく押されたキー。`ascii` は文字か、後退キーの 0x08。
     Key { ascii: u8 },
+    /// ほかのタスクからの、窓の操作依頼。
+    WindowOp { from: u64, op: WindowOp },
+    /// メインが依頼を終えた印。
+    Done,
 }
 
 impl Message {
@@ -63,4 +83,46 @@ pub fn on_timer(value: i64) {
 /// 自分の待ち行列から取り出す。空なら眠る。
 pub fn wait_for_message() -> Message {
     task::receive_message()
+}
+
+/// 返事を待つあいだに届いた点滅。ターミナルのタスクだけが使う。
+static mut PENDING_BLINK: bool = false;
+
+pub fn take_pending_blink() -> bool {
+    unsafe {
+        let pending = PENDING_BLINK;
+        PENDING_BLINK = false;
+        pending
+    }
+}
+
+/// メインへ窓の操作を頼み、終わるまで待つ。
+pub fn request_window(op: WindowOp) {
+    let from = task::current_id();
+    task::send_message(task::MAIN_TASK, Message::WindowOp { from, op });
+    loop {
+        match task::receive_message() {
+            Message::Done => return,
+            Message::Timer { value } if value == crate::terminal::BLINK => unsafe {
+                PENDING_BLINK = true;
+            },
+            _ => {}
+        }
+    }
+}
+
+/// メインが依頼を実行する。呼ぶのはメインのタスクだけ。
+pub fn run_window_op(op: WindowOp) {
+    crate::layer::with_layers(|layers| match op {
+        WindowOp::Move { layer, x, y } => layers.move_to(layer, x, y),
+        WindowOp::MoveRel { layer, dx, dy } => layers.move_by(layer, dx, dy),
+        WindowOp::Draw { layer } => layers.draw_id(layer),
+        WindowOp::DrawRect {
+            layer,
+            x,
+            y,
+            w,
+            h,
+        } => layers.draw_id_rect(layer, x, y, w, h),
+    });
 }

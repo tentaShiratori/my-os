@@ -12,15 +12,17 @@ use core::arch::naked_asm;
 
 const PT_LOAD: u32 = 1;
 const APP_BASE: u64 = 0xffff_8000_0000_0000;
-/// アプリのスタック。1ページ。伸びる向きは下。
-const STACK_PAGE: u64 = 0xffff_ffff_ffff_e000;
+/// アプリのスタック。4ページ。伸びる向きは下。
+/// syscall の途中で待つと、1ページでは足りない。
+const STACK_PAGE: u64 = 0xffff_ffff_ffff_c000;
+const STACK_BYTES: u64 = 0x3000;
 /// 引数のページ。ポインタの並びと文字列を置く。
 const ARG_PAGE: u64 = 0xffff_ffff_ffff_f000;
 /// スタックの先頭。最初の push で STACK_PAGE の末尾へ書く。
 const STACK_TOP: u64 = 0xffff_ffff_ffff_f000;
 
-/// ファイルを探して実行する。見つかれば、戻ってきたときの値。無ければ `None`。
-/// リング3のアプリは、自分ではカーネルへ戻れない。普通はここへ戻らない。
+/// ファイルを探して実行する。見つかれば、終了コード。無ければ `None`。
+/// アプリは終了システムコールで、ここへ戻ってくる。
 pub fn run(name: &str, args: &[&str]) -> Option<i32> {
     let file = fat::read_file(name)?;
     // メッセージ待ちのあとで割り込みが止まっていると、アプリ中の割り込みも止まる。
@@ -104,24 +106,28 @@ fn run_elf(file: &[u8], args: &[&str]) -> i32 {
 
 /// スタックと引数を用意し、リング3へ移る。
 fn start_user(entry: u64, args: &[&str]) -> i32 {
-    if paging::map_app_range(STACK_PAGE, 4096).is_err()
+    if paging::map_app_range(STACK_PAGE, STACK_BYTES).is_err()
         || paging::map_app_range(ARG_PAGE, 4096).is_err()
     {
         paging::unmap_app();
         return -1;
     }
     let argc = write_args(args);
+    let mut os_stack = 0u64;
+    crate::task::set_os_stack_slot(core::ptr::addr_of_mut!(os_stack) as u64);
     // rdi=argc, rsi=argv。リング3の入口がこの約束で受け取る。
-    call_app(
+    let ret = call_app(
         argc,
         ARG_PAGE,
         segment::APP_SS as u64,
         segment::APP_CS as u64,
         entry,
         STACK_TOP,
+        core::ptr::addr_of_mut!(os_stack),
     );
+    crate::task::set_os_stack_slot(0);
     paging::unmap_app();
-    0
+    ret
 }
 
 /// 引数を、アプリから見えるページへ写す。戻り値は argc。
@@ -157,6 +163,7 @@ fn write_args(args: &[&str]) -> i32 {
 
 /// スタックに SS, RSP, CS, RIP を積み、far return でリング3へ移る。
 /// 第1引数と第2引数は、すでに RDI と RSI に入っている。
+/// 終了システムコールは、保存した OS スタックへ戻り、ここから呼び出し元へ返る。
 #[unsafe(naked)]
 extern "sysv64" fn call_app(
     _argc: i32,
@@ -165,8 +172,12 @@ extern "sysv64" fn call_app(
     _cs: u64,
     _rip: u64,
     _rsp: u64,
-) {
+    _os_stack: *mut u64,
+) -> i32 {
     naked_asm!(
+        // 第7引数は、戻り先の次に積まれている。いまの RSP をそこへ書く。
+        "mov rax, [rsp+8]",
+        "mov [rax], rsp",
         "push rdx", // SS
         "push r9",  // RSP
         "push rcx", // CS

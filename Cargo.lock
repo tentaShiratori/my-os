@@ -104,6 +104,9 @@ dependencies = [
 [[package]]
 name = "fault"
 version = "0.1.0"
+dependencies = [
+ "syscall",
+]
 
 [[package]]
 name = "find-msvc-tools"
@@ -179,6 +182,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "large"
+version = "0.1.0"
+dependencies = [
+ "syscall",
+]
+
+[[package]]
 name = "libc"
 version = "0.2.192"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -202,6 +212,9 @@ dependencies = [
 [[package]]
 name = "onlyhlt"
 version = "0.1.0"
+dependencies = [
+ "syscall",
+]
 
 [[package]]
 name = "pin-project-lite"
@@ -236,6 +249,9 @@ checksum = "985ede7b27e96936c369ba18787c9178af0ef38d130792fc88e936242a7071c4"
 [[package]]
 name = "rpn"
 version = "0.1.0"
+dependencies = [
+ "syscall",
+]
 
 [[package]]
 name = "rustversion"
@@ -276,6 +292,10 @@ dependencies = [
  "quote",
  "unicode-ident",
 ]
+
+[[package]]
+name = "syscall"
+version = "0.1.0"
 
 [[package]]
 name = "tokio"
@@ -393,4 +413,11 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7837d08f69c77cf6b07689544538e017c1bfcf57e34b4c0ff58e6c2cd3b37091"
 dependencies = [
  "windows-link",
+]
+
+[[package]]
+name = "winhello"
+version = "0.1.0"
+dependencies = [
+ "syscall",
 ]

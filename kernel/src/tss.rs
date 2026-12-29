@@ -31,15 +31,22 @@ static mut TSS: Tss = Tss {
 };
 
 /// 割り込み用スタック。8ページ = 32KiB。
-const RSP0_PAGES: usize = 8;
+const STACK_PAGES: usize = 8;
+/// タイマ割り込みが使う IST の番号。IDT の IST 欄と同じ。
+pub const IST_TIMER: u8 = 1;
 static mut RSP0_STACK: u64 = 0;
+static mut IST1_STACK: u64 = 0;
 
-/// メモリ管理のあとで呼ぶ。RSP0 用の場所を取り、TSS を CPU に教える。
+/// メモリ管理のあとで呼ぶ。RSP0 と IST1 用の場所を取り、TSS を CPU に教える。
 pub fn init() {
-    let stack = memory::allocate(RSP0_PAGES).expect("tss stack");
+    let stack = memory::allocate(STACK_PAGES).expect("tss stack");
+    let ist = memory::allocate(STACK_PAGES).expect("ist stack");
     unsafe {
         RSP0_STACK = stack;
-        TSS.rsp0 = stack + (RSP0_PAGES as u64) * 4096;
+        IST1_STACK = ist;
+        TSS.rsp0 = stack + (STACK_PAGES as u64) * 4096;
+        // IST の番号は 1 から。配列の先頭が IST1。
+        TSS.ist[0] = ist + (STACK_PAGES as u64) * 4096;
         TSS.iomap = core::mem::size_of::<Tss>() as u16;
         segment::set_tss(
             core::ptr::addr_of!(TSS) as u64,

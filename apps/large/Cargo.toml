@@ -1,0 +1,12 @@
+[package]
+name = "large"
+version = "0.1.0"
+edition = "2021"
+description = "大きな配列を持つアプリ"
+
+[dependencies]
+syscall = { path = "../syscall" }
+
+[[bin]]
+name = "large"
+path = "src/main.rs"

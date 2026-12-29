@@ -1,0 +1,8 @@
+[package]
+name = "syscall"
+version = "0.1.0"
+edition = "2021"
+description = "アプリが OS を呼ぶための、小さな共通部品"
+
+[lib]
+path = "src/lib.rs"

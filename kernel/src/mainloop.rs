@@ -13,6 +13,8 @@ pub enum WindowOp {
     Move { layer: usize, x: i32, y: i32 },
     MoveRel { layer: usize, dx: i32, dy: i32 },
     Draw { layer: usize },
+    /// 窓を手前へ出し、選ばれた状態にする。
+    Activate { layer: usize },
     DrawRect {
         layer: usize,
         x: i32,
@@ -153,6 +155,9 @@ pub fn run_window_op(op: WindowOp) {
         WindowOp::Move { layer, x, y } => layers.move_to(layer, x, y),
         WindowOp::MoveRel { layer, dx, dy } => layers.move_by(layer, dx, dy),
         WindowOp::Draw { layer } => layers.draw_id(layer),
+        WindowOp::Activate { layer } => {
+            layers.activate_clicked(layer, crate::layer::mouse_layer());
+        }
         WindowOp::DrawRect {
             layer,
             x,

@@ -2,7 +2,10 @@
 name = "fault"
 version = "0.1.0"
 edition = "2021"
-description = "カーネルの番地を読んで、例外表示を確かめるアプリ"
+description = "わざと例外を起こすアプリ"
+
+[dependencies]
+syscall = { path = "../syscall" }
 
 [[bin]]
 name = "fault"

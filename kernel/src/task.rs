@@ -95,6 +95,8 @@ pub struct Task {
     level: usize,
     sleeping: bool,
     messages: ArrayQueue<Message, QUEUE_SIZE>,
+    /// CallApp が保存した、OS 側スタック位置へのポインタ。
+    os_stack_slot: u64,
 }
 
 pub struct TaskManager {
@@ -124,6 +126,7 @@ pub fn init() {
             level: 3,
             sleeping: false,
             messages: ArrayQueue::new(Message::zero()),
+            os_stack_slot: 0,
         };
         NEXT_ID = 2;
         let mut manager = TaskManager {
@@ -186,6 +189,7 @@ pub fn new_task(entry: extern "C" fn(), stack_size: usize, level: usize) -> u64 
                     level: if level > 3 { 3 } else { level },
                     sleeping: true,
                     messages: ArrayQueue::new(Message::zero()),
+                    os_stack_slot: 0,
                 });
                 // 新規タスクは起床させて、実行できるようにする。
                 manager.tasks[index].sleeping = false;
@@ -194,6 +198,35 @@ pub fn new_task(entry: extern "C" fn(), stack_size: usize, level: usize) -> u64 
         }
     }
     id
+}
+
+/// CallApp が、OS スタックの保存先をいまのタスクへ覚える。
+pub fn set_os_stack_slot(slot: u64) {
+    unsafe {
+        if let Some(manager) = (*addr_of_mut!(MANAGER)).as_mut() {
+            let current = manager.current;
+            manager.tasks[current].os_stack_slot = slot;
+        }
+    }
+}
+
+/// CallApp が保存した、OS 側の RSP。無ければ 0。
+pub extern "sysv64" fn os_stack_top() -> u64 {
+    let slot = os_stack_slot();
+    if slot == 0 {
+        return 0;
+    }
+    unsafe { *(slot as *const u64) }
+}
+
+/// いまのタスクが覚えた、OS スタックの保存先。無ければ 0。
+pub fn os_stack_slot() -> u64 {
+    unsafe {
+        let Some(manager) = (*addr_of_mut!(MANAGER)).as_ref() else {
+            return 0;
+        };
+        manager.tasks[manager.current].os_stack_slot
+    }
 }
 
 pub fn current_id() -> u64 {

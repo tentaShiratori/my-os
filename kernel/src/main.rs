@@ -430,6 +430,7 @@ fn setup_layers() {
             MAIN_WINDOW = main_id;
             TEXT_WINDOW = text_id;
         }
+        layer::set_mouse_layer(mouse_id);
         terminal::set_layer(term_id);
         console::attach_window(console_id);
     });

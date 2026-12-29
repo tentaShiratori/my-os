@@ -1,4 +1,4 @@
-//! カーネル。デスクトップを描き、PCI を表示し、USB マウスでカーソルを動かす。
+//! カーネル。デスクトップを描き、割り込みで USB マウスを受け取ってカーソルを動かす。
 
 #![no_std]
 #![no_main]
@@ -6,8 +6,11 @@
 mod console;
 mod font;
 mod graphics;
+mod interrupt;
+mod mainloop;
 mod mouse;
 mod pci;
+mod queue;
 mod xhci;
 
 use common::{FrameBufferConfig, MemoryMap, PixelColor};
@@ -46,6 +49,8 @@ pub extern "sysv64" fn kernel_main(
     config: *const FrameBufferConfig,
     memory_map: *const MemoryMap,
 ) -> ! {
+    interrupt::disable();
+
     if config.is_null() {
         loop {}
     }
@@ -66,11 +71,11 @@ pub extern "sysv64" fn kernel_main(
     cursor.draw();
 
     match pci::find_xhci() {
-        Some(device) => match xhci::init_from_pci(&device) {
+        Some(device) => match setup_mouse_with_interrupt(&device) {
             Ok(()) => write_string(
                 8,
                 8,
-                "xHCI mouse ready. Move the mouse.",
+                "xHCI interrupt ready. Move the mouse.",
                 PixelColor::new(255, 255, 255),
                 &font::FONT_UNSCII_16,
             ),
@@ -91,13 +96,32 @@ pub extern "sysv64" fn kernel_main(
         ),
     }
 
+    interrupt::enable();
+
     loop {
-        if let Some(xhc) = xhci::controller() {
-            if let Some((dx, dy)) = xhc.poll_mouse() {
-                cursor.move_by(dx as i32, dy as i32, width as i32, height as i32);
-            }
-        }
+        let message = mainloop::wait_for_message();
+        cursor.move_by(
+            message.dx as i32,
+            message.dy as i32,
+            width as i32,
+            height as i32,
+        );
     }
+}
+
+fn setup_mouse_with_interrupt(device: &pci::PciDevice) -> Result<(), &'static str> {
+    xhci::init_from_pci(device)?;
+
+    // 第7章では、UEFI が残した CS を IDT に書く。
+    interrupt::init(interrupt::current_cs());
+
+    let apic_id = interrupt::local_apic_id();
+    pci::configure_msi_fixed(device, apic_id, interrupt::XHCI_VECTOR)?;
+
+    if let Some(xhc) = xhci::controller() {
+        xhc.enable_interrupt();
+    }
+    Ok(())
 }
 
 fn draw_pci_list() {

@@ -13,6 +13,7 @@ mod font;
 mod graphics;
 mod heap;
 mod interrupt;
+mod kanji;
 mod keyboard;
 mod layer;
 mod mainloop;
@@ -84,6 +85,7 @@ pub extern "sysv64" fn kernel_main_new_stack(
         Ok(()) => printk!("FAT ready\n"),
         Err(message) => printk!("FAT error: {}\n", message),
     }
+    kanji::init();
     print_acpi();
     printk!("APIC timer freq: {} Hz\n", timer::frequency());
 
@@ -99,7 +101,7 @@ pub extern "sysv64" fn kernel_main_new_stack(
 
     // マウスのレイヤを用意したあとで、最初のターミナルタスクを作る。
     task::init();
-    task::new_task(idle_entry, 4096, 0);
+    task::new_task(idle_entry, 32 * 1024, 0);
 
     match pci::find_xhci() {
         Some(device) => match setup_mouse_with_interrupt(&device) {

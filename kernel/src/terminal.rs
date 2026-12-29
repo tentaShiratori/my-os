@@ -81,16 +81,7 @@ pub fn current_layer_id() -> usize {
 
 /// アプリの PutString。いまのターミナルへ書く。
 pub fn write_app(bytes: &[u8]) {
-    let mut i = 0;
-    while i < bytes.len() {
-        let c = bytes[i];
-        if c == b'\n' {
-            newline();
-        } else if c >= 0x20 && c <= 0x7e {
-            put_char(c);
-        }
-        i += 1;
-    }
+    print_bytes(bytes);
 }
 
 /// このレイヤがアクティブなとき、キーを渡すタスクを覚える。
@@ -136,6 +127,10 @@ struct Terminal {
     /// `noterm` が起動時に流し込むコマンド。
     command: [u8; LINE_MAX],
     command_len: usize,
+    /// `>` の書き込み先。無いときは画面。
+    redirect_on: bool,
+    redirect_entry: usize,
+    redirect_off: u32,
 }
 
 impl Terminal {
@@ -159,6 +154,9 @@ impl Terminal {
             used: false,
             command: [0; LINE_MAX],
             command_len: 0,
+            redirect_on: false,
+            redirect_entry: 0,
+            redirect_off: 0,
         }
     }
 }
@@ -508,6 +506,30 @@ fn execute_line(line: &[u8; LINE_MAX], len: usize) {
     if len == 0 {
         return;
     }
+    let mut body = [0u8; LINE_MAX];
+    let mut body_len = len;
+    let mut i = 0;
+    while i < len {
+        body[i] = line[i];
+        i += 1;
+    }
+    if let Some(cut) = find_redirect(&body, len) {
+        if !begin_redirect(&body[cut + 1..len]) {
+            return;
+        }
+        body_len = cut;
+        while body_len > 0 && body[body_len - 1] == b' ' {
+            body_len -= 1;
+        }
+    }
+    execute_body(&body, body_len);
+    end_redirect();
+}
+
+fn execute_body(line: &[u8; LINE_MAX], len: usize) {
+    if len == 0 {
+        return;
+    }
     let mut cmd_end = 0;
     while cmd_end < len && line[cmd_end] != b' ' {
         cmd_end += 1;
@@ -554,9 +576,9 @@ fn execute_line(line: &[u8; LINE_MAX], len: usize) {
     if run_app(line, len, cmd_end) {
         return;
     }
-    print_str("no such command: ");
-    print_bytes(cmd);
-    newline();
+    print_err("no such command: ");
+    print_err_bytes(cmd);
+    print_err_newline();
 }
 
 fn memstat() {
@@ -578,36 +600,22 @@ fn memstat() {
 
 fn cat(name: &[u8]) {
     if name.is_empty() {
-        print_str("cat: need a file name");
-        newline();
+        print_err("cat: need a file name");
+        print_err_newline();
         return;
     }
     let text = unsafe { core::str::from_utf8_unchecked(name) };
     match crate::fat::read_file(text) {
         Some(bytes) => {
-            let mut i = 0;
-            while i < bytes.len() {
-                let c = bytes[i];
-                // 行の終わりの CR は、画面では改行として扱う。
-                if c == b'\r' {
-                    i += 1;
-                    continue;
-                }
-                if c == b'\n' {
-                    newline();
-                } else if c >= 0x20 && c <= 0x7e {
-                    put_char(c);
-                }
-                i += 1;
-            }
-            if term().cursor_x != 0 {
+            print_bytes(&bytes);
+            if !bytes.is_empty() && bytes[bytes.len() - 1] != b'\n' && term().cursor_x != 0 {
                 newline();
             }
         }
         None => {
-            print_str("file not found: ");
-            print_bytes(name);
-            newline();
+            print_err("file not found: ");
+            print_err_bytes(name);
+            print_err_newline();
         }
     }
 }
@@ -632,11 +640,17 @@ fn run_app(line: &[u8; LINE_MAX], len: usize, cmd_end: usize) -> bool {
         argc += 1;
         start = end;
     }
-    match crate::app::run(name, &args[..argc]) {
+    // アプリの標準出力だけをリダイレクト先へつなぐ。終了の知らせは画面に残す。
+    if term().redirect_on {
+        task::set_redirect(Some(term().redirect_entry));
+    }
+    let result = crate::app::run(name, &args[..argc]);
+    task::set_redirect(None);
+    match result {
         Some(ret) => {
-            print_str("app exited. ret = ");
-            print_i32(ret);
-            newline();
+            print_err("app exited. ret = ");
+            print_err_i32(ret);
+            print_err_newline();
             true
         }
         None => false,
@@ -676,9 +690,9 @@ fn ls(path: &[u8]) {
     };
     let (found, post_slash) = crate::fat::find_path(text);
     let Some(entry) = found else {
-        print_str("no such file: ");
-        print_bytes(path);
-        newline();
+        print_err("no such file: ");
+        print_err_bytes(path);
+        print_err_newline();
         return;
     };
     if entry.is_dir() {
@@ -689,9 +703,9 @@ fn ls(path: &[u8]) {
         return;
     }
     if post_slash {
-        print_str("not a directory: ");
-        print_bytes(path);
-        newline();
+        print_err("not a directory: ");
+        print_err_bytes(path);
+        print_err_newline();
         return;
     }
     print_str(entry.name_str());
@@ -788,39 +802,195 @@ fn print_str(text: &str) {
     print_bytes(text.as_bytes());
 }
 
+/// エラーと終了の知らせ。リダイレクト中も画面へ出す。
+fn print_err(text: &str) {
+    let saved = term().redirect_on;
+    term().redirect_on = false;
+    print_str(text);
+    term().redirect_on = saved;
+}
+
+fn print_err_bytes(bytes: &[u8]) {
+    let saved = term().redirect_on;
+    term().redirect_on = false;
+    print_bytes(bytes);
+    term().redirect_on = saved;
+}
+
+fn print_err_newline() {
+    let saved = term().redirect_on;
+    term().redirect_on = false;
+    newline();
+    term().redirect_on = saved;
+}
+
+fn print_err_i32(value: i32) {
+    let saved = term().redirect_on;
+    term().redirect_on = false;
+    print_i32(value);
+    term().redirect_on = saved;
+}
+
+fn find_redirect(line: &[u8], len: usize) -> Option<usize> {
+    let mut i = 0;
+    while i < len {
+        if line[i] == b'>' {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// `>` の右をファイルとして開く。無ければ作り、あれば先頭から上書きする。
+fn begin_redirect(rest: &[u8]) -> bool {
+    let mut start = 0;
+    while start < rest.len() && rest[start] == b' ' {
+        start += 1;
+    }
+    let mut end = rest.len();
+    while end > start && rest[end - 1] == b' ' {
+        end -= 1;
+    }
+    if start >= end {
+        print_err("redirect: need a file name");
+        print_err_newline();
+        return false;
+    }
+    let path = unsafe { core::str::from_utf8_unchecked(&rest[start..end]) };
+    let (found, post_slash) = crate::fat::find_path(path);
+    if let Some(entry) = found {
+        if entry.is_dir() || post_slash {
+            print_err("redirect: is a directory");
+            print_err_newline();
+            return false;
+        }
+    }
+    let loc = match crate::fat::create_file(path) {
+        Ok(loc) => loc,
+        Err(_) => {
+            print_err("redirect: cannot open ");
+            print_err_bytes(&rest[start..end]);
+            print_err_newline();
+            return false;
+        }
+    };
+    if !crate::fat::truncate(loc.entry_offset) {
+        print_err("redirect: cannot truncate");
+        print_err_newline();
+        return false;
+    }
+    let t = term();
+    t.redirect_on = true;
+    t.redirect_entry = loc.entry_offset;
+    t.redirect_off = 0;
+    true
+}
+
+fn end_redirect() {
+    term().redirect_on = false;
+    task::set_redirect(None);
+}
+
+fn write_redirect(bytes: &[u8]) {
+    let (entry, off) = {
+        let t = term();
+        (t.redirect_entry, t.redirect_off)
+    };
+    let wrote = crate::fat::write_at(entry, off, bytes) as u32;
+    term().redirect_off = off.saturating_add(wrote);
+}
+
+/// UTF-8 を1文字読む。壊れていれば、そのバイトをそのまま1文字にする。
+fn decode_utf8(bytes: &[u8]) -> (char, usize) {
+    if bytes.is_empty() {
+        return ('\0', 0);
+    }
+    let first = bytes[0];
+    let need = if first < 0x80 {
+        1
+    } else if first & 0xe0 == 0xc0 {
+        2
+    } else if first & 0xf0 == 0xe0 {
+        3
+    } else if first & 0xf8 == 0xf0 {
+        4
+    } else {
+        1
+    };
+    if need == 1 || bytes.len() < need {
+        return (first as char, 1);
+    }
+    match core::str::from_utf8(&bytes[..need]) {
+        Ok(text) => (text.chars().next().unwrap_or(first as char), need),
+        Err(_) => (first as char, 1),
+    }
+}
+
 fn print_bytes(bytes: &[u8]) {
+    if term().redirect_on {
+        write_redirect(bytes);
+        return;
+    }
     let mut i = 0;
     while i < bytes.len() {
-        put_char(bytes[i]);
-        i += 1;
+        let (c, used) = decode_utf8(&bytes[i..]);
+        i += used;
+        if c == '\r' {
+            continue;
+        }
+        if c == '\n' {
+            newline();
+            continue;
+        }
+        if (c as u32) < 0x20 {
+            continue;
+        }
+        put_glyph(c);
     }
 }
 
 fn put_char(c: u8) {
+    if term().redirect_on {
+        write_redirect(&[c]);
+        return;
+    }
+    put_glyph(c as char);
+}
+
+fn put_glyph(c: char) {
+    let width_cols = if crate::kanji::char_width(c) == 16 { 2 } else { 1 };
     let (id, x, y) = {
         let t = term();
         if !t.windowed {
             return;
         }
+        if t.cursor_x + width_cols > COLS {
+            // 行末に全角が入らないときは、先に改行する。
+            drop_cursor_for_wrap();
+        }
+        let t = term();
         (t.layer, inner_x(t.cursor_x), inner_y(t.cursor_y))
     };
     erase_cursor();
+    let mut buf = [0u8; 4];
+    let text = c.encode_utf8(&mut buf);
     crate::interrupt::disable();
     layer::with_layers(|layers| {
         layers.layer_mut(id).window.write_string(
             x,
             y,
-            unsafe { core::str::from_utf8_unchecked(&[c]) },
+            text,
             window::rgb(0xffffff),
             Some(window::rgb(0x000000)),
             &font::FONT_UNSCII_16,
         );
     });
     crate::interrupt::enable();
-    request_rect(x, y, 8, 16);
+    request_rect(x, y, width_cols * 8, 16);
     let wrap = {
         let t = term();
-        t.cursor_x += 1;
+        t.cursor_x += width_cols;
         t.cursor_x >= COLS
     };
     if wrap {
@@ -832,7 +1002,26 @@ fn put_char(c: u8) {
     }
 }
 
+/// 全角が行末に入らないとき、カーソルだけ次の行へ送る。
+fn drop_cursor_for_wrap() {
+    let t = term();
+    if !t.windowed {
+        return;
+    }
+    erase_cursor();
+    t.cursor_x = 0;
+    if t.cursor_y + 1 < ROWS {
+        t.cursor_y += 1;
+    } else {
+        scroll1();
+    }
+}
+
 fn newline() {
+    if term().redirect_on {
+        write_redirect(b"\n");
+        return;
+    }
     let t = term();
     if !t.windowed {
         return;

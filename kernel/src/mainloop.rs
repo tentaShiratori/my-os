@@ -28,8 +28,8 @@ pub enum Message {
     Mouse { dx: i8, dy: i8, buttons: u8 },
     /// 論理タイマの期限が来た。`value` は登録したときに決めた番号。
     Timer { value: i64 },
-    /// 新しく押されたキー。`ascii` は文字か、後退キーの 0x08。
-    Key { ascii: u8 },
+    /// 新しく押されたキー。`ascii` は文字か後退キー。矢印は `keycode` だけが入る。
+    Key { ascii: u8, keycode: u8 },
     /// ほかのタスクからの、窓の操作依頼。
     WindowOp { from: u64, op: WindowOp },
     /// メインが依頼を終えた印。
@@ -63,8 +63,15 @@ pub fn on_xhci_interrupt() {
                 let mut i = 0;
                 while i < count {
                     let ascii = crate::keyboard::to_ascii(keys[i], now[0]);
-                    if ascii != 0 {
-                        task::send_message(task::MAIN_TASK, Message::Key { ascii });
+                    // 矢印は文字にならないので、キーコードも一緒に送る。
+                    if ascii != 0 || keys[i] == 0x51 || keys[i] == 0x52 {
+                        task::send_message(
+                            task::MAIN_TASK,
+                            Message::Key {
+                                ascii,
+                                keycode: keys[i],
+                            },
+                        );
                     }
                     i += 1;
                 }
@@ -87,12 +94,40 @@ pub fn wait_for_message() -> Message {
 
 /// 返事を待つあいだに届いた点滅。ターミナルのタスクだけが使う。
 static mut PENDING_BLINK: bool = false;
+/// 返事を待つあいだに届いたキー。落とさないように覚えておく。
+static mut PENDING_KEYS: [(u8, u8); 16] = [(0, 0); 16];
+static mut PENDING_KEY_LEN: usize = 0;
 
 pub fn take_pending_blink() -> bool {
     unsafe {
         let pending = PENDING_BLINK;
         PENDING_BLINK = false;
         pending
+    }
+}
+
+pub fn take_pending_key() -> Option<(u8, u8)> {
+    unsafe {
+        if PENDING_KEY_LEN == 0 {
+            return None;
+        }
+        let key = PENDING_KEYS[0];
+        let mut i = 1;
+        while i < PENDING_KEY_LEN {
+            PENDING_KEYS[i - 1] = PENDING_KEYS[i];
+            i += 1;
+        }
+        PENDING_KEY_LEN -= 1;
+        Some(key)
+    }
+}
+
+fn push_pending_key(ascii: u8, keycode: u8) {
+    unsafe {
+        if PENDING_KEY_LEN < 16 {
+            PENDING_KEYS[PENDING_KEY_LEN] = (ascii, keycode);
+            PENDING_KEY_LEN += 1;
+        }
     }
 }
 
@@ -106,6 +141,7 @@ pub fn request_window(op: WindowOp) {
             Message::Timer { value } if value == crate::terminal::BLINK => unsafe {
                 PENDING_BLINK = true;
             },
+            Message::Key { ascii, keycode } => push_pending_key(ascii, keycode),
             _ => {}
         }
     }

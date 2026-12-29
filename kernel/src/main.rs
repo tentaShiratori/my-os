@@ -89,13 +89,11 @@ pub extern "sysv64" fn kernel_main_new_stack(
 
     // xHCI の初期化は、タスクを用意したあとで行う。
     task::init();
-    let task_b = task::new_task(task_b_entry, 8 * 1024, 2);
-    let terminal_task = task::new_task(terminal::task_entry, 4096, 1);
+    let terminal_task = task::new_task(terminal::task_entry, 8 * 1024, 1);
     task::new_task(idle_entry, 4096, 0);
-    unsafe {
-        TASK_B_ID = task_b;
-    }
     terminal::set_task(terminal_task);
+    terminal::bind_layer_task(terminal::layer_id(), terminal_task);
+    terminal::start_live();
 
     match pci::find_xhci() {
         Some(device) => match setup_mouse_with_interrupt(&device) {
@@ -131,23 +129,21 @@ pub extern "sysv64" fn kernel_main_new_stack(
                     timer::add_timer(timer::tick() + 50, BLINK_TIMER);
                 }
             }
-            mainloop::Message::Key { ascii } => {
+            mainloop::Message::Key { ascii, keycode } => {
                 let active = active_layer();
                 if active == Some(text_window_id()) {
                     text.input(ascii);
                     cursor_on = true;
                     draw_text_box(&text, cursor_on);
-                } else if active == Some(task_b_window_id()) {
-                    if ascii == b's' {
-                        task::sleep(task_b_id());
-                        printk!("Task B sleep\n");
-                    } else if ascii == b'w' {
-                        task::wake(task_b_id());
-                        printk!("Task B wake\n");
-                    } else {
+                } else if let Some(layer) = active {
+                    // アクティブな窓にタスクが結びついていれば、そこへキーを送る。
+                    let dest = terminal::task_for_layer(layer);
+                    if dest != 0 {
+                        task::send_message(dest, mainloop::Message::Key { ascii, keycode });
+                    } else if ascii != 0 {
                         printk!("key {}\n", ascii as char);
                     }
-                } else {
+                } else if ascii != 0 {
                     printk!("key {}\n", ascii as char);
                 }
             }
@@ -160,59 +156,11 @@ pub extern "sysv64" fn kernel_main_new_stack(
     }
 }
 
-extern "C" fn task_b_entry() {
-    let mut count = 0u64;
-    loop {
-        count = count.wrapping_add(1);
-        draw_task_b(count);
-        // 画面への写しはメインに頼み、終わるまで待つ。
-        mainloop::request_window(mainloop::WindowOp::Draw {
-            layer: task_b_window_id(),
-        });
-    }
-}
-
 extern "C" fn idle_entry() {
     loop {
         // することが無いときは CPU を休ませる。
         interrupt::enable_and_halt();
     }
-}
-
-fn draw_task_b(count: u64) {
-    let id = task_b_window_id();
-    let mut buf = [0u8; 20];
-    let text = format_count(count, &mut buf);
-    // 描いている途中で切り替わらないように、短く割り込みを止める。
-    interrupt::disable();
-    layer::with_layers(|layers| {
-        let window = &mut layers.layer_mut(id).window;
-        // 内側は枠を除いた位置。左 4、上 24。
-        window.fill_rect(4, 24, 8 * 12, 16, window::rgb(0xffffff));
-        window.write_string(
-            8,
-            28,
-            text,
-            window::rgb(0x000000),
-            Some(window::rgb(0xffffff)),
-            &font::FONT_UNSCII_16,
-        );
-    });
-    interrupt::enable();
-}
-
-fn format_count(mut value: u64, buf: &mut [u8; 20]) -> &str {
-    if value == 0 {
-        buf[0] = b'0';
-        return unsafe { core::str::from_utf8_unchecked(&buf[..1]) };
-    }
-    let mut i = 20;
-    while value > 0 {
-        i -= 1;
-        buf[i] = b'0' + (value % 10) as u8;
-        value /= 10;
-    }
-    unsafe { core::str::from_utf8_unchecked(&buf[i..]) }
 }
 
 const BLINK_TIMER: i64 = 1;
@@ -391,13 +339,6 @@ fn setup_mouse_with_interrupt(device: &pci::PciDevice) -> Result<(), &'static st
 static mut MOUSE_LAYER: usize = 0;
 static mut MAIN_WINDOW: usize = 0;
 static mut TEXT_WINDOW: usize = 0;
-static mut TASK_B_WINDOW: usize = 0;
-static mut TASK_B_ID: u64 = 0;
-
-fn task_b_id() -> u64 {
-    unsafe { TASK_B_ID }
-}
-
 fn mouse_layer_id() -> usize {
     unsafe { MOUSE_LAYER }
 }
@@ -408,10 +349,6 @@ fn main_window_id() -> usize {
 
 fn text_window_id() -> usize {
     unsafe { TEXT_WINDOW }
-}
-
-fn task_b_window_id() -> usize {
-    unsafe { TASK_B_WINDOW }
 }
 
 fn active_layer() -> Option<usize> {
@@ -442,10 +379,6 @@ fn setup_layers() {
     window::draw_window(&mut text_window, "Text Box", false);
     text_window.fill_rect(4, 24, 152, 24, window::rgb(0xffffff));
 
-    let mut task_b_window = Window::new(160, 68, format);
-    window::draw_window(&mut task_b_window, "Task B", false);
-    task_b_window.fill_rect(4, 24, 152, 40, window::rgb(0xffffff));
-
     let mut term_window = Window::new(terminal::WIDTH, terminal::HEIGHT, format);
     window::draw_window(&mut term_window, "MikanTerm", false);
 
@@ -459,8 +392,6 @@ fn setup_layers() {
         layers.set_draggable(main_id, true);
         let text_id = layers.add(Layer::new(text_window, 280, 200).with_title("Text Box"));
         layers.set_draggable(text_id, true);
-        let task_b_id = layers.add(Layer::new(task_b_window, 480, 120).with_title("Task B"));
-        layers.set_draggable(task_b_id, true);
         let term_id = layers.add(
             Layer::new(term_window, 100, 200).with_title("MikanTerm"),
         );
@@ -470,7 +401,6 @@ fn setup_layers() {
             MOUSE_LAYER = mouse_id;
             MAIN_WINDOW = main_id;
             TEXT_WINDOW = text_id;
-            TASK_B_WINDOW = task_b_id;
         }
         terminal::set_layer(term_id);
         console::attach_window(console_id);
@@ -478,6 +408,8 @@ fn setup_layers() {
     // ターミナルの初期描画は、割り込みを止めたまま行う。
     terminal::draw_initial();
     layer::with_layers(|layers| {
+        // 起動直後からターミナルへ打てるように、MikanTerm を選んでおく。
+        layers.activate_clicked(terminal::layer_id(), mouse_layer_id());
         layers.draw_all();
     });
 }

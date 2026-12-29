@@ -12,6 +12,7 @@ pub struct PciDevice {
     pub device: u8,
     pub function: u8,
     pub vendor_id: u16,
+    pub header_type: u8,
     pub class_code: u32,
 }
 
@@ -20,6 +21,7 @@ static mut DEVICES: [PciDevice; MAX_DEVICES] = [PciDevice {
     device: 0,
     function: 0,
     vendor_id: 0,
+    header_type: 0,
     class_code: 0,
 }; MAX_DEVICES];
 static mut DEVICE_COUNT: usize = 0;
@@ -77,6 +79,7 @@ fn scan_function(bus: u8, device: u8, function: u8) {
         device,
         function,
         vendor_id,
+        header_type: read_header_type(bus, device, function),
         class_code,
     });
 
@@ -103,6 +106,11 @@ fn add_device(device: PciDevice) {
 
 pub fn is_xhci(device: &PciDevice) -> bool {
     device.class_code == 0x0c0330
+}
+
+/// ヘッダタイプ。ビット7はマルチファンクションの印で、表示では下位だけ使う。
+pub fn header_type(device: &PciDevice) -> u8 {
+    device.header_type & 0x7f
 }
 
 /// Intel 製の xHCI を優先して探す。

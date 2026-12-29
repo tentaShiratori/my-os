@@ -84,15 +84,6 @@ pub fn enable_and_halt() {
     }
 }
 
-/// いまの CS を読む。第7章では、UEFI が残したコードセグメントをそのまま使う。
-pub fn current_cs() -> u16 {
-    let cs: u16;
-    unsafe {
-        asm!("mov {0:x}, cs", out(reg) cs, options(nomem, nostack, preserves_flags));
-    }
-    cs
-}
-
 /// Local APIC の ID。MSI の届け先に使う。
 pub fn local_apic_id() -> u8 {
     let value = unsafe { read_mmio_u32(APIC_ID) };

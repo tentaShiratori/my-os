@@ -148,6 +148,8 @@ pub fn init_from_pci(device: &PciDevice) -> Result<(), &'static str> {
     if mmio == 0 {
         return Err("xHCI BAR0 is zero");
     }
+    // QEMU は xHCI を 64GiB より上に置くことがある。そこも仮想=物理で見えるようにする。
+    crate::paging::map_2mib_identity(mmio);
 
     unsafe {
         let controller = &mut *core::ptr::addr_of_mut!(CONTROLLER);

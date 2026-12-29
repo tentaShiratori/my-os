@@ -24,6 +24,7 @@ pub fn range() -> (u64, u64) {
 pub extern "sysv64" fn switch_and_run(
     _config: *const FrameBufferConfig,
     _memory_map: *const MemoryMap,
+    _rsdp: *const u8,
 ) -> ! {
     naked_asm!(
         "lea rax, [{stack} + {size}]",

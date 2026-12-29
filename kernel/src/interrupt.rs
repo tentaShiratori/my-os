@@ -10,6 +10,8 @@ use core::ptr::addr_of;
 const IDT_LEN: usize = 256;
 /// xHCI の割り込みに使うベクタ番号。
 pub const XHCI_VECTOR: u8 = 0x40;
+/// Local APIC タイマの割り込みに使うベクタ番号。
+pub const TIMER_VECTOR: u8 = 0x41;
 
 const APIC_EOI: u64 = 0xfee0_00b0;
 const APIC_ID: u64 = 0xfee0_0020;
@@ -76,6 +78,15 @@ pub fn enable() {
     }
 }
 
+/// 割り込みが許可されているか。フラグレジスタの IF ビットを見る。
+pub fn enabled() -> bool {
+    let flags: u64;
+    unsafe {
+        asm!("pushfq", "pop {}", out(reg) flags, options(nomem, preserves_flags));
+    }
+    flags & 0x200 != 0
+}
+
 /// 割り込みを許可してから、次の割り込みまで CPU を休ませる。
 /// `sti` の直後の `hlt` は、その間に割り込みを取りこぼさない組み合わせ。
 pub fn enable_and_halt() {
@@ -111,6 +122,7 @@ pub fn init(code_selector: u16) {
             i += 1;
         }
         idt[XHCI_VECTOR as usize].set_handler(xhci_handler as *const () as u64, code_selector);
+        idt[TIMER_VECTOR as usize].set_handler(timer_handler as *const () as u64, code_selector);
 
         let idtr = Idtr {
             limit: (core::mem::size_of::<[IdtEntry; IDT_LEN]>() - 1) as u16,
@@ -174,6 +186,40 @@ extern "C" fn xhci_handler() {
 /// 割り込みの本体。イベントを FIFO に積み、EOI を送る。
 extern "C" fn xhci_interrupt() {
     crate::mainloop::on_xhci_interrupt();
+    notify_end_of_interrupt();
+}
+
+/// APIC タイマ割り込みの入口。
+#[unsafe(naked)]
+extern "C" fn timer_handler() {
+    naked_asm!(
+        "push rax",
+        "push rcx",
+        "push rdx",
+        "push rsi",
+        "push rdi",
+        "push r8",
+        "push r9",
+        "push r10",
+        "push r11",
+        "call {handler}",
+        "pop r11",
+        "pop r10",
+        "pop r9",
+        "pop r8",
+        "pop rdi",
+        "pop rsi",
+        "pop rdx",
+        "pop rcx",
+        "pop rax",
+        "iretq",
+        handler = sym timer_interrupt,
+    );
+}
+
+/// tick を進め、期限が来たタイマをキューへ入れる。最後に必ず EOI を送る。
+extern "C" fn timer_interrupt() {
+    crate::timer::on_interrupt();
     notify_end_of_interrupt();
 }
 

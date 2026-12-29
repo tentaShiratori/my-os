@@ -5,6 +5,7 @@
 
 extern crate alloc;
 
+mod acpi;
 mod console;
 mod font;
 mod graphics;
@@ -50,8 +51,9 @@ const CONSOLE_Y: i32 = 0;
 pub extern "sysv64" fn kernel_main(
     config: *const FrameBufferConfig,
     memory_map: *const MemoryMap,
+    rsdp: *const u8,
 ) -> ! {
-    stack::switch_and_run(config, memory_map)
+    stack::switch_and_run(config, memory_map, rsdp)
 }
 
 /// 専用スタック上で動く、本来のカーネル処理。
@@ -59,13 +61,69 @@ pub extern "sysv64" fn kernel_main(
 pub extern "sysv64" fn kernel_main_new_stack(
     config: *const FrameBufferConfig,
     memory_map: *const MemoryMap,
+    rsdp: *const u8,
 ) -> ! {
     interrupt::disable();
+    initialize_kernel(config, memory_map, rsdp);
 
+    console::init();
+    setup_layers();
+    print_memory_map();
+    pci::scan_all();
+    print_pci_list();
+    print_rsdp(rsdp);
+
+    let (width, height) = graphics::screen_size();
+    let cursor_id = mouse_layer_id();
+    let mut cursor = MouseCursor::new(Vector2D::new(200, 160), cursor_id);
+    layer::with_layers(|layers| {
+        layers.move_to(cursor_id, 200, 160);
+    });
+
+    match pci::find_xhci() {
+        Some(device) => match setup_mouse_with_interrupt(&device) {
+            Ok(()) => printk!("xHCI interrupt ready. Move the mouse.\n"),
+            Err(message) => printk!("xHCI error: {}\n", message),
+        },
+        None => printk!("xHCI controller not found\n"),
+    }
+
+    // 確認用。200 tick のタイマは通知のたびに値を 1 増やして再登録する。
+    // 600 tick のタイマは一度だけ通知する。
+    timer::add_timer(timer::tick() + 200, 1);
+    timer::add_timer(timer::tick() + 600, 600);
+
+    interrupt::enable();
+
+    let mut count = 0u64;
+    loop {
+        let message = mainloop::wait_for_message();
+        match message {
+            mainloop::Message::Mouse { dx, dy, buttons } => {
+                cursor.on_report(dx as i32, dy as i32, buttons, width as i32, height as i32);
+            }
+            mainloop::Message::Timer { value } => {
+                if value == 600 {
+                    printk!("timer timeout 600\n");
+                } else {
+                    printk!("timer timeout value={}\n", value);
+                    timer::add_timer(timer::tick() + 200, value + 1);
+                }
+                count = count.wrapping_add(1);
+                draw_counter(count);
+            }
+        }
+    }
+}
+
+fn initialize_kernel(
+    config: *const FrameBufferConfig,
+    memory_map: *const MemoryMap,
+    _rsdp: *const u8,
+) {
     if config.is_null() || memory_map.is_null() {
         loop {}
     }
-
     let config = unsafe { *config };
     if !graphics::init(config) {
         loop {}
@@ -100,48 +158,12 @@ pub extern "sysv64" fn kernel_main_new_stack(
     }
     graphics::init_back_buffer();
     timer::init();
+}
 
-    console::init();
-    setup_layers();
-
-    // 先に計測してスクロールさせる。そのあとで、残したい表示を書く。
-    measure_draw_and_scroll();
-    print_memory_map();
-    pci::scan_all();
-    print_pci_list();
-
-    let (width, height) = graphics::screen_size();
-    let cursor_id = mouse_layer_id();
-    let mut cursor = MouseCursor::new(Vector2D::new(200, 160), cursor_id);
-    layer::with_layers(|layers| {
-        layers.move_to(cursor_id, 200, 160);
-    });
-
-    match pci::find_xhci() {
-        Some(device) => match setup_mouse_with_interrupt(&device) {
-            Ok(()) => printk!("xHCI interrupt ready. Move the mouse.\n"),
-            Err(message) => printk!("xHCI error: {}\n", message),
-        },
-        None => printk!("xHCI controller not found\n"),
-    }
-
-    interrupt::enable();
-
-    // 第10章では待ちのあいだも数え続ける。あとでタイマ待ちに変える。
-    let mut count = 0u64;
-    loop {
-        count = count.wrapping_add(1);
-        draw_counter(count);
-
-        while let Some(message) = mainloop::receive_message() {
-            cursor.on_report(
-                message.dx as i32,
-                message.dy as i32,
-                message.buttons,
-                width as i32,
-                height as i32,
-            );
-        }
+fn print_rsdp(rsdp: *const u8) {
+    match acpi::read_rsdp(rsdp) {
+        Ok(info) => printk!("RSDP ok xsdt={:#x}\n", info.xsdt_address),
+        Err(message) => printk!("RSDP error: {}\n", message),
     }
 }
 
@@ -254,32 +276,6 @@ fn draw_desktop_on(window: &mut Window) {
         PixelColor::new(80, 80, 80),
     );
     window.fill_rect(8, bar_top + 8, 80, 24, PixelColor::new(70, 70, 70));
-}
-
-fn measure_draw_and_scroll() {
-    timer::start();
-    layer::with_layers(|layers| layers.draw_all());
-    let draw_ticks = timer::elapsed();
-    printk!("layer draw ticks: {}\n", draw_ticks);
-
-    // 画面がいっぱいになるまで改行し、遅いスクロールを測る。
-    console::set_fast_scroll(false);
-    let mut i = 0;
-    while i < console::ROWS {
-        printk!("\n");
-        i += 1;
-    }
-    timer::start();
-    console::scroll_for_measure();
-    let slow = timer::elapsed();
-
-    console::set_fast_scroll(true);
-    timer::start();
-    console::scroll_for_measure();
-    let fast = timer::elapsed();
-
-    printk!("scroll ticks slow={} fast={}\n", slow, fast);
-    printk!("layer draw ticks: {}\n", draw_ticks);
 }
 
 fn reserve_used_regions(boot_map: &MemoryMap) {

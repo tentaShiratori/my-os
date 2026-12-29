@@ -101,6 +101,31 @@ pub struct Task {
     app_frames: Vec<u64>,
     /// アプリのファイル記述子。0 は標準入力、1 は標準出力、2 は標準エラー。
     files: [FileDesc; 11],
+    /// デマンドページングの範囲。終端は含まない。
+    dpaging_begin: u64,
+    dpaging_end: u64,
+    /// 次のファイルマップを置く、下側へ伸びる終端。
+    file_map_end: u64,
+    file_maps: [FileMapping; 8],
+    file_map_len: usize,
+}
+
+/// ファイルを貼った仮想アドレスの範囲。
+#[derive(Clone, Copy)]
+pub struct FileMapping {
+    pub fd: u64,
+    pub begin: u64,
+    pub end: u64,
+}
+
+impl FileMapping {
+    const fn empty() -> Self {
+        Self {
+            fd: 0,
+            begin: 0,
+            end: 0,
+        }
+    }
 }
 
 /// アプリから見えるファイル記述子。
@@ -150,6 +175,11 @@ pub fn init() {
             os_stack_slot: 0,
             app_frames: Vec::new(),
             files: [FileDesc::Empty; 11],
+            dpaging_begin: 0,
+            dpaging_end: 0,
+            file_map_end: 0,
+            file_maps: [FileMapping::empty(); 8],
+            file_map_len: 0,
         };
         NEXT_ID = 2;
         let mut manager = TaskManager {
@@ -215,6 +245,11 @@ pub fn new_task(entry: extern "C" fn(), stack_size: usize, level: usize) -> u64 
                     os_stack_slot: 0,
                     app_frames: Vec::new(),
                     files: [FileDesc::Empty; 11],
+            dpaging_begin: 0,
+            dpaging_end: 0,
+            file_map_end: 0,
+            file_maps: [FileMapping::empty(); 8],
+            file_map_len: 0,
                 });
                 // 新規タスクは起床させて、実行できるようにする。
                 manager.tasks[index].sleeping = false;
@@ -313,6 +348,89 @@ pub fn advance_fd(fd: u64, bytes: u32) {
                 *offset = offset.saturating_add(bytes);
             }
         }
+    }
+}
+
+/// デマンドページングの範囲を覚える。
+pub fn set_dpaging(begin: u64, end: u64) {
+    unsafe {
+        if let Some(manager) = (*addr_of_mut!(MANAGER)).as_mut() {
+            let task = &mut manager.tasks[manager.current];
+            task.dpaging_begin = begin;
+            task.dpaging_end = end;
+        }
+    }
+}
+
+/// デマンドページングの範囲。
+pub fn dpaging_range() -> (u64, u64) {
+    unsafe {
+        let Some(manager) = (*addr_of_mut!(MANAGER)).as_ref() else {
+            return (0, 0);
+        };
+        let task = &manager.tasks[manager.current];
+        (task.dpaging_begin, task.dpaging_end)
+    }
+}
+
+/// デマンドページングの終端を伸ばし、伸ばす前の終端を返す。
+pub fn extend_dpaging(pages: u64) -> u64 {
+    unsafe {
+        let Some(manager) = (*addr_of_mut!(MANAGER)).as_mut() else {
+            return 0;
+        };
+        let task = &mut manager.tasks[manager.current];
+        let end = task.dpaging_end;
+        task.dpaging_end = end.saturating_add(pages.saturating_mul(4096));
+        end
+    }
+}
+
+/// ファイルマップの開始位置を、`0xffffffffffffe000` に戻す。
+pub fn reset_file_maps() {
+    unsafe {
+        if let Some(manager) = (*addr_of_mut!(MANAGER)).as_mut() {
+            let task = &mut manager.tasks[manager.current];
+            task.file_map_end = 0xffff_ffff_ffff_e000;
+            task.file_map_len = 0;
+            task.file_maps = [FileMapping::empty(); 8];
+        }
+    }
+}
+
+/// ファイルマップを1件足し、開始アドレスを返す。入り切らなければ 0。
+pub fn push_file_map(fd: u64, size: u64) -> u64 {
+    unsafe {
+        let Some(manager) = (*addr_of_mut!(MANAGER)).as_mut() else {
+            return 0;
+        };
+        let task = &mut manager.tasks[manager.current];
+        if task.file_map_len >= 8 || task.file_map_end == 0 {
+            return 0;
+        }
+        let end = task.file_map_end;
+        let begin = end.saturating_sub(size) & !0xfff;
+        task.file_maps[task.file_map_len] = FileMapping { fd, begin, end };
+        task.file_map_len += 1;
+        task.file_map_end = begin;
+        begin
+    }
+}
+
+/// アドレスを含むファイルマップ。
+pub fn file_map_of(addr: u64) -> Option<FileMapping> {
+    unsafe {
+        let manager = (*addr_of_mut!(MANAGER)).as_ref()?;
+        let task = &manager.tasks[manager.current];
+        let mut i = 0;
+        while i < task.file_map_len {
+            let map = task.file_maps[i];
+            if map.begin <= addr && addr < map.end {
+                return Some(map);
+            }
+            i += 1;
+        }
+        None
     }
 }
 

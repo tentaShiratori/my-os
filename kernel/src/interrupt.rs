@@ -175,7 +175,7 @@ fn register_exceptions(idt: &mut [IdtEntry; IDT_LEN], code_selector: u16) {
     idt[11].set_handler(exc11 as *const () as u64, code_selector);
     idt[12].set_handler(exc12 as *const () as u64, code_selector);
     idt[13].set_handler(exc13 as *const () as u64, code_selector);
-    idt[14].set_handler(exc14 as *const () as u64, code_selector);
+    idt[14].set_handler(pf_entry as *const () as u64, code_selector);
     idt[16].set_handler(exc16 as *const () as u64, code_selector);
     idt[17].set_handler(exc17 as *const () as u64, code_selector);
     idt[18].set_handler(exc18 as *const () as u64, code_selector);
@@ -196,6 +196,12 @@ macro_rules! exception_no_error {
                 "test rax, rax",
                 "jz 2f",
                 "mov rsp, rax",
+                "pop r15",
+                "pop r14",
+                "pop r13",
+                "pop r12",
+                "pop rbp",
+                "pop rbx",
                 "mov eax, 139",
                 "sti",
                 "ret",
@@ -222,6 +228,12 @@ macro_rules! exception_with_error {
                 "test rax, rax",
                 "jz 2f",
                 "mov rsp, rax",
+                "pop r15",
+                "pop r14",
+                "pop r13",
+                "pop r12",
+                "pop rbp",
+                "pop rbx",
                 "mov eax, 139",
                 "sti",
                 "ret",
@@ -247,7 +259,131 @@ exception_with_error!(exc10, 10);
 exception_with_error!(exc11, 11);
 exception_with_error!(exc12, 12);
 exception_with_error!(exc13, 13);
-exception_with_error!(exc14, 14);
+/// ページフォルト。直せるときは、保存したレジスタで命令をやり直す。
+#[unsafe(naked)]
+extern "C" fn pf_entry() {
+    naked_asm!(
+        "push rax",
+        "push rbx",
+        "push rcx",
+        "push rdx",
+        "push rsi",
+        "push rdi",
+        "push rbp",
+        "push r8",
+        "push r9",
+        "push r10",
+        "push r11",
+        "push r12",
+        "push r13",
+        "push r14",
+        "push r15",
+        // 15 個積むと 8 バイトずれる。呼び出しの前に 16 バイト境界へ戻す。
+        "sub rsp, 8",
+        "mov rdi, [rsp + 128]",
+        "mov rsi, cr2",
+        "mov rdx, [rsp + 144]",
+        "call {handler}",
+        "add rsp, 8",
+        "cmp rax, 0",
+        "je 2f",
+        "cmp rax, 1",
+        "je 3f",
+        "hlt",
+        "jmp 5f",
+        "2:",
+        "pop r15",
+        "pop r14",
+        "pop r13",
+        "pop r12",
+        "pop r11",
+        "pop r10",
+        "pop r9",
+        "pop r8",
+        "pop rbp",
+        "pop rdi",
+        "pop rsi",
+        "pop rdx",
+        "pop rcx",
+        "pop rbx",
+        "pop rax",
+        "add rsp, 8",
+        "iretq",
+        "3:",
+        "call {os_stack}",
+        "mov rsp, rax",
+        "pop r15",
+        "pop r14",
+        "pop r13",
+        "pop r12",
+        "pop rbp",
+        "pop rbx",
+        "mov eax, 139",
+        "sti",
+        "ret",
+        "5:",
+        "hlt",
+        "jmp 5b",
+        handler = sym on_page_fault,
+        os_stack = sym crate::task::os_stack_top,
+    );
+}
+
+/// 0 なら再開、1 ならアプリを終える、2 なら止める。
+extern "sysv64" fn on_page_fault(error: u64, cr2: u64, cs: u64) -> u64 {
+    let present = error & 1 != 0;
+    let write = error & 2 != 0;
+    let user = error & 4 != 0;
+    let handled = if present && write {
+        // 利用者の書き込みが本の対象。WP を立てたので、syscall が読み取り専用ページへ書く場合も同じにする。
+        let _ = user;
+        crate::paging::copy_one_page(cr2).is_ok()
+    } else if present {
+        false
+    } else {
+        let (begin, end) = crate::task::dpaging_range();
+        if begin <= cr2 && cr2 < end {
+            crate::paging::map_one_page(cr2).is_ok()
+        } else if let Some(map) = crate::task::file_map_of(cr2) {
+            prepare_file_page(map, cr2)
+        } else {
+            false
+        }
+    };
+    if handled {
+        return 0;
+    }
+    if cs & 3 == 3 && crate::task::os_stack_top() != 0 {
+        return 1;
+    }
+    printk!(
+        "#PF err={:#x} CR2={:#x}\n",
+        error,
+        cr2
+    );
+    2
+}
+
+fn prepare_file_page(map: crate::task::FileMapping, cr2: u64) -> bool {
+    let page = cr2 & !0xfff;
+    if crate::paging::map_one_page(page).is_err() {
+        return false;
+    }
+    let Some(crate::task::FileDesc::File { entry_offset, .. }) = crate::task::desc_of(map.fd) else {
+        return false;
+    };
+    let Some((cluster, size)) = crate::fat::file_meta(entry_offset) else {
+        return false;
+    };
+    let offset = page.saturating_sub(map.begin);
+    if offset >= size as u64 {
+        return true;
+    }
+    let dest = unsafe { core::slice::from_raw_parts_mut(page as *mut u8, 4096) };
+    let _got = crate::fat::read_at(cluster, size, offset as u32, dest);
+    true
+}
+
 exception_no_error!(exc16, 16);
 exception_with_error!(exc17, 17);
 exception_no_error!(exc18, 18);

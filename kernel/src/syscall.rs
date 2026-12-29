@@ -23,6 +23,8 @@
 //! | 0x8000000b | 0x0b | CreateTimer | モード, 通知値, ミリ秒 |
 //! | 0x8000000c | 0x0c | OpenFile | パス, フラグ。`@stdin` は fd 0。`O_CREAT` は 0x200 |
 //! | 0x8000000d | 0x0d | ReadFile | fd, バッファ, 長さ。fd 0 はキーを待ち、Ctrl-D で 0 |
+//! | 0x8000000e | 0x0e | DemandPages | ページ数, フラグ。戻り値は伸ばす前の終端 |
+//! | 0x8000000f | 0x0f | MapFile | fd, 大きさの書き先, フラグ。戻り値は開始アドレス |
 //!
 //! 戻り値は RAX に値、RDX にエラー番号。エラー 0 が成功。
 
@@ -65,6 +67,10 @@ pub const SYS_CREATE_TIMER: u64 = 0x0b;
 pub const SYS_OPEN_FILE: u64 = 0x0c;
 /// ファイルを読む。
 pub const SYS_READ_FILE: u64 = 0x0d;
+/// デマンドページを要求する。
+pub const SYS_DEMAND_PAGES: u64 = 0x0e;
+/// ファイルを仮想アドレスへ貼る。
+pub const SYS_MAP_FILE: u64 = 0x0f;
 
 /// レイヤ番号の上位に立てると、その場では画面へ写さない。
 const LAYER_NO_REDRAW: u64 = 1 << 32;
@@ -183,7 +189,14 @@ extern "C" fn syscall_entry() {
         "sysretq",
         "2:",
         // RAX は OS のスタック、RDX は終了コード。
+        // CallApp が積んだ、呼び出し側のレジスタを戻す。
         "mov rsp, rax",
+        "pop r15",
+        "pop r14",
+        "pop r13",
+        "pop r12",
+        "pop rbp",
+        "pop rbx",
         "mov rax, rdx",
         // syscall 入口で止めた割り込みを戻してから、呼び出し元へ返る。
         "sti",
@@ -219,6 +232,8 @@ extern "sysv64" fn syscall_handler(
         SYS_CREATE_TIMER => create_timer(arg1, arg2, arg3),
         SYS_OPEN_FILE => open_file(arg1, arg2),
         SYS_READ_FILE => read_file(arg1, arg2, arg3),
+        SYS_DEMAND_PAGES => demand_pages(arg1),
+        SYS_MAP_FILE => map_file(arg1, arg2),
         _ => (0, EINVAL),
     };
     unsafe {
@@ -677,10 +692,10 @@ fn read_file(fd: u64, buf: u64, len: u64) -> (u64, u64) {
                 return (0, EBADF);
             };
             let mut n = len as usize;
-            if n > 1024 {
-                n = 1024;
+            if n > 4096 {
+                n = 4096;
             }
-            let mut tmp = [0u8; 1024];
+            let mut tmp = [0u8; 4096];
             let got = crate::fat::read_at(cluster, size, offset, &mut tmp[..n]);
             unsafe {
                 core::ptr::copy_nonoverlapping(tmp.as_ptr(), buf as *mut u8, got);
@@ -757,6 +772,35 @@ fn upper_ascii(c: u8) -> u8 {
     } else {
         c
     }
+}
+
+/// デマンドページの範囲を伸ばし、伸ばす前の終端を返す。ページはまだ割り当てない。
+fn demand_pages(num_pages: u64) -> (u64, u64) {
+    if num_pages > 1024 {
+        return (0, EINVAL);
+    }
+    (crate::task::extend_dpaging(num_pages), 0)
+}
+
+/// ファイルを、スタックの下の仮想アドレスへ貼る。ページテーブルはまだ触らない。
+fn map_file(fd: u64, size_ptr: u64) -> (u64, u64) {
+    let Some(crate::task::FileDesc::File { entry_offset, .. }) = crate::task::desc_of(fd) else {
+        return (0, EBADF);
+    };
+    if size_ptr < APP_BASE {
+        return (0, EFAULT);
+    }
+    let Some((_, size)) = crate::fat::file_meta(entry_offset) else {
+        return (0, EBADF);
+    };
+    unsafe {
+        *(size_ptr as *mut u64) = size as u64;
+    }
+    let begin = crate::task::push_file_map(fd, size as u64);
+    if begin == 0 {
+        return (0, EINVAL);
+    }
+    (begin, 0)
 }
 
 /// アプリ用タイマを作る。戻り値は、実際の期限をミリ秒に直した値。

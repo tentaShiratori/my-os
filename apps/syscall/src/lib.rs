@@ -38,6 +38,10 @@ pub const SYS_CREATE_TIMER: u64 = 0x8000_000b;
 pub const SYS_OPEN_FILE: u64 = 0x8000_000c;
 /// ファイルを読む。
 pub const SYS_READ_FILE: u64 = 0x8000_000d;
+/// デマンドページを要求する。
+pub const SYS_DEMAND_PAGES: u64 = 0x8000_000e;
+/// ファイルを仮想アドレスへ貼る。
+pub const SYS_MAP_FILE: u64 = 0x8000_000f;
 
 /// この旗をレイヤ番号に足すと、描いたあとすぐには画面へ写さない。
 pub const LAYER_NO_REDRAW: u64 = 1 << 32;
@@ -356,17 +360,40 @@ pub fn read(fd: u64, buf: &mut [u8]) -> Result<u64, u64> {
     ))
 }
 
-/// 仮のヒープ。4096 バイトの静的な並びから、前へ進めるだけ。
+/// デマンドページを要求する。戻り値は、伸ばす前の終端。
+pub fn demand_pages(num_pages: u64) -> Result<u64, u64> {
+    check(syscall(SYS_DEMAND_PAGES, num_pages, 0, 0, 0, 0, 0))
+}
+
+/// ファイルを仮想アドレスへ貼る。大きさは `file_size` へ書く。戻り値は開始アドレス。
+pub fn map_file(fd: u64, file_size: &mut u64) -> Result<u64, u64> {
+    check(syscall(
+        SYS_MAP_FILE,
+        fd,
+        file_size as *mut u64 as u64,
+        0,
+        0,
+        0,
+        0,
+    ))
+}
+
+/// ヒープを伸ばす。足りなければデマンドページを足す。失敗したら null。
 pub fn sbrk(size: usize) -> *mut u8 {
-    static mut HEAP: [u8; 4096] = [0; 4096];
-    static mut USED: usize = 0;
+    static mut DPAGE_END: u64 = 0;
+    static mut PROGRAM_BREAK: u64 = 0;
     unsafe {
-        if USED + size > 4096 {
-            return core::ptr::null_mut();
+        if DPAGE_END == 0 || DPAGE_END < PROGRAM_BREAK + size as u64 {
+            let pages = ((size + 4095) / 4096) as u64;
+            let Ok(end) = demand_pages(pages) else {
+                return core::ptr::null_mut();
+            };
+            PROGRAM_BREAK = end;
+            DPAGE_END = end + 4096 * pages;
         }
-        let ptr = core::ptr::addr_of_mut!(HEAP).cast::<u8>().add(USED);
-        USED += size;
-        ptr
+        let prev = PROGRAM_BREAK;
+        PROGRAM_BREAK += size as u64;
+        prev as *mut u8
     }
 }
 

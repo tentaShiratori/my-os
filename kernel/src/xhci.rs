@@ -478,7 +478,8 @@ impl Xhc {
     }
 
     /// イベントリングからマウスレポートを1件取り出す。割り込みハンドラから呼ぶ。
-    pub fn take_mouse_report(&mut self) -> Option<(i8, i8)> {
+    /// 戻り値は (ボタン, 横の移動, 縦の移動)。左ボタンはビット0。
+    pub fn take_mouse_report(&mut self) -> Option<(u8, i8, i8)> {
         if !self.mouse_ready {
             return None;
         }
@@ -488,10 +489,11 @@ impl Xhc {
             if trb_type(event) != TRB_TRANSFER_EVENT {
                 continue;
             }
+            let buttons = self.report.0[0];
             let dx = self.report.0[1] as i8;
             let dy = self.report.0[2] as i8;
             self.queue_mouse_transfer();
-            return Some((dx, dy));
+            return Some((buttons, dx, dy));
         }
     }
 

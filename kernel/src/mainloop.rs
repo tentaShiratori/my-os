@@ -1,4 +1,4 @@
-//! 割り込みとメインループのあいだで、マウス移動を受け渡す。
+//! 割り込みとメインループのあいだで、マウスの出来事を受け渡す。
 //!
 //! ハンドラは FIFO に積むだけにして、カーソルの描画はメインループで行う。
 
@@ -14,29 +14,43 @@ const QUEUE_SIZE: usize = 32;
 pub struct Message {
     pub dx: i8,
     pub dy: i8,
+    /// ボタンの状態。左ボタンはビット0。
+    pub buttons: u8,
 }
 
 impl Message {
     pub const fn zero() -> Self {
-        Self { dx: 0, dy: 0 }
+        Self {
+            dx: 0,
+            dy: 0,
+            buttons: 0,
+        }
     }
 }
 
 static mut QUEUE: ArrayQueue<Message, QUEUE_SIZE> = ArrayQueue::new(Message::zero());
 
-/// 割り込みハンドラから呼ばれる。マウスの移動量を FIFO へ積む。
+/// 割り込みハンドラから呼ばれる。マウスの移動とボタンを FIFO へ積む。
 pub fn on_xhci_interrupt() {
     let Some(xhc) = xhci::controller() else {
         return;
     };
 
-    while let Some((dx, dy)) = xhc.take_mouse_report() {
+    while let Some((buttons, dx, dy)) = xhc.take_mouse_report() {
         unsafe {
-            let _ = (*addr_of_mut!(QUEUE)).push(Message { dx, dy });
+            let _ = (*addr_of_mut!(QUEUE)).push(Message { dx, dy, buttons });
         }
     }
     // メインループが古い個数を見続けないようにする。
     core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+}
+
+/// メッセージがあれば取り出す。無ければ `None`。
+pub fn receive_message() -> Option<Message> {
+    interrupt::disable();
+    let message = unsafe { (*addr_of_mut!(QUEUE)).pop() };
+    interrupt::enable();
+    message
 }
 
 /// 空なら割り込みを待ってから、もう一度取り出す準備をする。

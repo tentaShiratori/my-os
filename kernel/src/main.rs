@@ -22,6 +22,7 @@ mod memory_map;
 mod mouse;
 mod paging;
 mod pci;
+mod pipe;
 mod queue;
 mod segment;
 mod stack;

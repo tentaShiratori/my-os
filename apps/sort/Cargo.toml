@@ -1,0 +1,12 @@
+[package]
+name = "sort"
+version = "0.1.0"
+edition = "2021"
+description = "行をバイト順に並べるアプリ"
+
+[dependencies]
+syscall = { path = "../syscall" }
+
+[[bin]]
+name = "sort"
+path = "src/main.rs"

@@ -17,7 +17,7 @@ use core::mem::offset_of;
 use core::ptr::addr_of_mut;
 
 const DEFAULT_STACK: usize = 32 * 1024;
-const MAX_TASKS: usize = 16;
+const MAX_TASKS: usize = 32;
 const QUEUE_SIZE: usize = 32;
 const LEVELS: usize = 4;
 /// タイマと xHCI の通知先。メインのタスク ID。
@@ -99,6 +99,15 @@ pub struct Task {
     os_stack_slot: u64,
     /// リダイレクト中の標準出力。`usize::MAX` なら端末。
     redirect_entry: usize,
+    /// 標準入力のパイプ。`usize::MAX` なら端末。
+    stdin_pipe: usize,
+    /// 標準出力のパイプ。`usize::MAX` なら端末かリダイレクト。
+    stdout_pipe: usize,
+    /// 終わったタスク。枠は次のタスクで使い回す。
+    finished: bool,
+    exit_code: i32,
+    /// このタスクの終了を待っているタスク。0 なら誰も待っていない。
+    waiter: u64,
     /// このタスクのアプリが使っているフレーム。
     app_frames: Vec<u64>,
     /// アプリのファイル記述子。0 は標準入力、1 は標準出力、2 は標準エラー。
@@ -145,6 +154,8 @@ pub enum FileDesc {
         offset: u32,
         writable: bool,
     },
+    /// パイプ。`write` が true なら書き側。
+    Pipe { id: usize, write: bool },
 }
 
 pub struct TaskManager {
@@ -176,6 +187,11 @@ pub fn init() {
             messages: ArrayQueue::new(Message::zero()),
             os_stack_slot: 0,
             redirect_entry: usize::MAX,
+            stdin_pipe: usize::MAX,
+            stdout_pipe: usize::MAX,
+            finished: false,
+            exit_code: 0,
+            waiter: 0,
             app_frames: Vec::new(),
             files: [FileDesc::Empty; 11],
             dpaging_begin: 0,
@@ -236,27 +252,46 @@ pub fn new_task(entry: extern "C" fn(), stack_size: usize, level: usize) -> u64 
     };
     unsafe {
         if let Some(manager) = (*addr_of_mut!(MANAGER)).as_mut() {
-            if manager.tasks.len() < MAX_TASKS {
-                let index = manager.tasks.len();
-                manager.tasks.push(Task {
+            let mut reuse = None;
+            let mut i = 0;
+            while i < manager.tasks.len() {
+                if manager.tasks[i].finished {
+                    reuse = Some(i);
+                    break;
+                }
+                i += 1;
+            }
+            if reuse.is_some() || manager.tasks.len() < MAX_TASKS {
+                let task = Task {
                     id,
                     context,
                     _stack: stack,
                     level: if level > 3 { 3 } else { level },
-                    sleeping: true,
+                    sleeping: false,
                     messages: ArrayQueue::new(Message::zero()),
                     os_stack_slot: 0,
-            redirect_entry: usize::MAX,
+                    redirect_entry: usize::MAX,
+                    stdin_pipe: usize::MAX,
+                    stdout_pipe: usize::MAX,
+                    finished: false,
+                    exit_code: 0,
+                    waiter: 0,
                     app_frames: Vec::new(),
                     files: [FileDesc::Empty; 11],
-            dpaging_begin: 0,
-            dpaging_end: 0,
-            file_map_end: 0,
-            file_maps: [FileMapping::empty(); 8],
-            file_map_len: 0,
-                });
-                // 新規タスクは起床させて、実行できるようにする。
-                manager.tasks[index].sleeping = false;
+                    dpaging_begin: 0,
+                    dpaging_end: 0,
+                    file_map_end: 0,
+                    file_maps: [FileMapping::empty(); 8],
+                    file_map_len: 0,
+                };
+                let index = if let Some(index) = reuse {
+                    manager.tasks[index] = task;
+                    index
+                } else {
+                    let index = manager.tasks.len();
+                    manager.tasks.push(task);
+                    index
+                };
                 manager.push_runnable(index);
             }
         }
@@ -289,6 +324,23 @@ pub fn push_app_frame(frame: u64) -> bool {
     }
 }
 
+/// 指定タスクのパイプをつなぐ。`None` で外す。
+pub fn set_pipes(id: u64, stdin: Option<usize>, stdout: Option<usize>) {
+    unsafe {
+        if let Some(manager) = (*addr_of_mut!(MANAGER)).as_mut() {
+            if let Some(index) = manager.index_of(id) {
+                manager.tasks[index].stdin_pipe = stdin.unwrap_or(usize::MAX);
+                manager.tasks[index].stdout_pipe = stdout.unwrap_or(usize::MAX);
+            }
+        }
+    }
+}
+
+/// いまのタスクのパイプをつなぐ。
+pub fn set_current_pipes(stdin: Option<usize>, stdout: Option<usize>) {
+    set_pipes(current_id(), stdin, stdout);
+}
+
 /// 標準出力のリダイレクト先を覚える。`None` で端末へ戻す。
 pub fn set_redirect(entry: Option<usize>) {
     unsafe {
@@ -304,9 +356,23 @@ pub fn open_stdio() {
     unsafe {
         if let Some(manager) = (*addr_of_mut!(MANAGER)).as_mut() {
             let current = manager.current;
-            manager.tasks[current].files[0] = FileDesc::Terminal;
+            let stdin_pipe = manager.tasks[current].stdin_pipe;
+            if stdin_pipe != usize::MAX {
+                manager.tasks[current].files[0] = FileDesc::Pipe {
+                    id: stdin_pipe,
+                    write: false,
+                };
+            } else {
+                manager.tasks[current].files[0] = FileDesc::Terminal;
+            }
+            let stdout_pipe = manager.tasks[current].stdout_pipe;
             let redirect = manager.tasks[current].redirect_entry;
-            if redirect != usize::MAX {
+            if stdout_pipe != usize::MAX {
+                manager.tasks[current].files[1] = FileDesc::Pipe {
+                    id: stdout_pipe,
+                    write: true,
+                };
+            } else if redirect != usize::MAX {
                 manager.tasks[current].files[1] = FileDesc::File {
                     entry_offset: redirect,
                     offset: 0,
@@ -546,6 +612,81 @@ pub fn sleep(id: u64) {
     }
     if enabled {
         interrupt::enable();
+    }
+}
+
+/// 割り込みを止めたまま、いまのタスクを眠らせる。戻ったあとも止めたまま。
+pub fn sleep_current_locked() {
+    unsafe {
+        let Some(manager) = (*addr_of_mut!(MANAGER)).as_mut() else {
+            return;
+        };
+        let current = manager.current;
+        if manager.tasks[current].sleeping || manager.tasks[current].finished {
+            return;
+        }
+        manager.tasks[current].sleeping = true;
+        manager.remove_runnable(current);
+        manager.switch_to_next();
+    }
+}
+
+/// いまのタスクを終わらせ、待っているタスクを起こす。ここへは戻らない。
+pub fn finish(code: i32) -> ! {
+    interrupt::disable();
+    unsafe {
+        if let Some(manager) = (*addr_of_mut!(MANAGER)).as_mut() {
+            let current = manager.current;
+            manager.tasks[current].finished = true;
+            manager.tasks[current].exit_code = code;
+            manager.tasks[current].sleeping = true;
+            manager.remove_runnable(current);
+            let waiter = manager.tasks[current].waiter;
+            manager.tasks[current].waiter = 0;
+            if waiter != 0 {
+                if let Some(index) = manager.index_of(waiter) {
+                    if manager.tasks[index].sleeping && !manager.tasks[index].finished {
+                        manager.tasks[index].sleeping = false;
+                        manager.push_runnable(index);
+                    }
+                }
+            }
+            manager.switch_to_next();
+        }
+    }
+    loop {
+        unsafe {
+            core::arch::asm!("hlt");
+        }
+    }
+}
+
+/// 指定タスクが終わるまで待ち、終了コードを返す。
+pub fn wait_finish(id: u64) -> i32 {
+    let waiter = current_id();
+    interrupt::disable();
+    loop {
+        let done = unsafe {
+            let Some(manager) = (*addr_of_mut!(MANAGER)).as_mut() else {
+                interrupt::enable();
+                return -1;
+            };
+            let Some(index) = manager.index_of(id) else {
+                interrupt::enable();
+                return -1;
+            };
+            if manager.tasks[index].finished {
+                Some(manager.tasks[index].exit_code)
+            } else {
+                manager.tasks[index].waiter = waiter;
+                None
+            }
+        };
+        if let Some(code) = done {
+            interrupt::enable();
+            return code;
+        }
+        sleep_current_locked();
     }
 }
 

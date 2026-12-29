@@ -116,6 +116,8 @@ const fn make_shifted() -> [u8; 256] {
     map[54] = b'<';
     map[55] = b'>';
     map[56] = b'?';
+    // 日本語キーボードの `|`。USB HID のキーコード 137 のシフト側。
+    map[137] = b'|';
     map
 }
 

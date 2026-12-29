@@ -1,13 +1,10 @@
-//! 割り込みとメインループのあいだで、マウスとタイマの出来事を受け渡す。
+//! 割り込みから、メインのタスクへ出来事を送る。
 //!
-//! ハンドラは FIFO に積むだけにして、描画はメインループで行う。
+//! ハンドラは待ち行列に積むだけにして、描画はメインのタスクで行う。
+//! 通知先はメイン（ID 1）。積んだあと、メインが眠っていれば起こす。
 
-use crate::interrupt;
-use crate::queue::ArrayQueue;
+use crate::task;
 use crate::xhci;
-use core::ptr::addr_of_mut;
-
-const QUEUE_SIZE: usize = 32;
 
 /// メインループが受け取る出来事。
 #[derive(Clone, Copy)]
@@ -29,9 +26,7 @@ impl Message {
     }
 }
 
-static mut QUEUE: ArrayQueue<Message, QUEUE_SIZE> = ArrayQueue::new(Message::zero());
-
-/// 割り込みハンドラから呼ばれる。マウスの移動とボタンを FIFO へ積む。
+/// 割り込みハンドラから呼ばれる。マウスとキーボードの出来事をメインへ送る。
 pub fn on_xhci_interrupt() {
     let Some(xhc) = xhci::controller() else {
         return;
@@ -39,9 +34,9 @@ pub fn on_xhci_interrupt() {
 
     while let Some(event) = xhc.take_event() {
         match event {
-            xhci::HidEvent::Mouse { buttons, dx, dy } => unsafe {
-                let _ = (*addr_of_mut!(QUEUE)).push(Message::Mouse { dx, dy, buttons });
-            },
+            xhci::HidEvent::Mouse { buttons, dx, dy } => {
+                task::send_message(task::MAIN_TASK, Message::Mouse { dx, dy, buttons });
+            }
             xhci::HidEvent::Keyboard { prev, now } => {
                 let mut keys = [0u8; 6];
                 let count = crate::keyboard::newly_pressed(&prev, &now, &mut keys);
@@ -49,9 +44,7 @@ pub fn on_xhci_interrupt() {
                 while i < count {
                     let ascii = crate::keyboard::to_ascii(keys[i], now[0]);
                     if ascii != 0 {
-                        unsafe {
-                            let _ = (*addr_of_mut!(QUEUE)).push(Message::Key { ascii });
-                        }
+                        task::send_message(task::MAIN_TASK, Message::Key { ascii });
                     }
                     i += 1;
                 }
@@ -63,26 +56,11 @@ pub fn on_xhci_interrupt() {
 
 /// 論理タイマの期限が来たときに、割り込みハンドラから呼ばれる。
 pub fn on_timer(value: i64) {
-    unsafe {
-        let _ = (*addr_of_mut!(QUEUE)).push(Message::Timer { value });
-    }
+    task::send_message(task::MAIN_TASK, Message::Timer { value });
     core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
 }
 
-/// 空なら割り込みを待ってから、もう一度取り出す。
+/// 自分の待ち行列から取り出す。空なら眠る。
 pub fn wait_for_message() -> Message {
-    loop {
-        interrupt::disable();
-        let empty = unsafe { (*addr_of_mut!(QUEUE)).count_volatile() == 0 };
-        if empty {
-            // sti の直後に hlt すると、そのあいだの割り込みを取りこぼさない。
-            interrupt::enable_and_halt();
-            continue;
-        }
-        let message = unsafe { (*addr_of_mut!(QUEUE)).pop() };
-        interrupt::enable();
-        if let Some(message) = message {
-            return message;
-        }
-    }
+    task::receive_message()
 }

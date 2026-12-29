@@ -83,6 +83,17 @@ pub extern "sysv64" fn kernel_main_new_stack(
         layers.move_to(cursor_id, 200, 160);
     });
 
+    // 0.5 秒ごとにカーソルを点滅させる。1 tick は 10 ミリ秒。
+    timer::add_timer(timer::tick() + 50, BLINK_TIMER);
+
+    // xHCI の初期化は、タスクを用意したあとで行う。
+    task::init();
+    let task_b = task::new_task(task_b_entry, 8 * 1024, 2);
+    task::new_task(idle_entry, 4096, 0);
+    unsafe {
+        TASK_B_ID = task_b;
+    }
+
     match pci::find_xhci() {
         Some(device) => match setup_mouse_with_interrupt(&device) {
             Ok(()) => printk!("xHCI interrupt ready. Move the mouse.\n"),
@@ -90,14 +101,6 @@ pub extern "sysv64" fn kernel_main_new_stack(
         },
         None => printk!("xHCI controller not found\n"),
     }
-
-    // 0.5 秒ごとにカーソルを点滅させる。1 tick は 10 ミリ秒。
-    timer::add_timer(timer::tick() + 50, BLINK_TIMER);
-
-    task::init();
-    task::new_task(task_b_entry, 8 * 1024);
-    task::new_task(idle_entry, 4096);
-    task::new_task(idle_entry, 4096);
 
     interrupt::enable();
 
@@ -119,9 +122,17 @@ pub extern "sysv64" fn kernel_main_new_stack(
                 }
             }
             mainloop::Message::Key { ascii } => {
-                text.input(ascii);
-                cursor_on = true;
-                draw_text_box(&text, cursor_on);
+                if ascii == b's' {
+                    task::sleep(task_b_id());
+                    printk!("Task B sleep\n");
+                } else if ascii == b'w' {
+                    task::wake(task_b_id());
+                    printk!("Task B wake\n");
+                } else {
+                    text.input(ascii);
+                    cursor_on = true;
+                    draw_text_box(&text, cursor_on);
+                }
             }
         }
     }
@@ -137,7 +148,8 @@ extern "C" fn task_b_entry() {
 
 extern "C" fn idle_entry() {
     loop {
-        core::hint::spin_loop();
+        // することが無いときは CPU を休ませる。
+        interrupt::enable_and_halt();
     }
 }
 
@@ -354,6 +366,11 @@ static mut MOUSE_LAYER: usize = 0;
 static mut MAIN_WINDOW: usize = 0;
 static mut TEXT_WINDOW: usize = 0;
 static mut TASK_B_WINDOW: usize = 0;
+static mut TASK_B_ID: u64 = 0;
+
+fn task_b_id() -> u64 {
+    unsafe { TASK_B_ID }
+}
 
 fn mouse_layer_id() -> usize {
     unsafe { MOUSE_LAYER }

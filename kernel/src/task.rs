@@ -5,7 +5,10 @@
 //! 切り替えの本体だけを短いアセンブリで書きます。
 //! 共有のタスク一覧は、切り替え中に割り込みが入らない場所で触ります。
 
+use crate::interrupt;
+use crate::mainloop::Message;
 use crate::paging;
+use crate::queue::ArrayQueue;
 use crate::segment;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -15,6 +18,10 @@ use core::ptr::addr_of_mut;
 
 const DEFAULT_STACK: usize = 4096;
 const MAX_TASKS: usize = 8;
+const QUEUE_SIZE: usize = 32;
+const LEVELS: usize = 4;
+/// タイマと xHCI の通知先。メインのタスク ID。
+pub const MAIN_TASK: u64 = 1;
 
 /// 1つのタスクを再開するために必要な値。
 /// 先頭から CR3, RIP, RFLAGS の順。FPU の状態は末尾の 512 バイト。
@@ -85,11 +92,17 @@ pub struct Task {
     pub context: TaskContext,
     /// メインのタスクは、起動時のスタックをそのまま使う。
     _stack: Vec<u8>,
+    level: usize,
+    sleeping: bool,
+    messages: ArrayQueue<Message, QUEUE_SIZE>,
 }
 
 pub struct TaskManager {
     tasks: Vec<Task>,
     current: usize,
+    /// 優先度ごとの実行可能タスク。先頭が次に動く候補。
+    runnable: [[usize; MAX_TASKS]; LEVELS],
+    runnable_len: [usize; LEVELS],
 }
 
 static mut MANAGER: Option<TaskManager> = None;
@@ -105,25 +118,32 @@ pub fn init() {
     unsafe {
         NEXT_ID = 1;
         let main = Task {
-            id: 1,
+            id: MAIN_TASK,
             context: TaskContext::empty(),
             _stack: Vec::new(),
+            level: 3,
+            sleeping: false,
+            messages: ArrayQueue::new(Message::zero()),
         };
         NEXT_ID = 2;
-        *addr_of_mut!(MANAGER) = Some(TaskManager {
+        let mut manager = TaskManager {
             tasks: {
                 let mut tasks = Vec::new();
                 tasks.push(main);
                 tasks
             },
             current: 0,
-        });
+            runnable: [[0; MAX_TASKS]; LEVELS],
+            runnable_len: [0; LEVELS],
+        };
+        manager.push_runnable(0);
+        *addr_of_mut!(MANAGER) = Some(manager);
         READY = true;
     }
 }
 
 /// 新しいタスクを作る。入口とスタックを用意し、最初の切り替えで動き出す。
-pub fn new_task(entry: extern "C" fn(), stack_size: usize) -> u64 {
+pub fn new_task(entry: extern "C" fn(), stack_size: usize, level: usize) -> u64 {
     let size = if stack_size == 0 {
         DEFAULT_STACK
     } else {
@@ -158,35 +178,207 @@ pub fn new_task(entry: extern "C" fn(), stack_size: usize) -> u64 {
     unsafe {
         if let Some(manager) = (*addr_of_mut!(MANAGER)).as_mut() {
             if manager.tasks.len() < MAX_TASKS {
+                let index = manager.tasks.len();
                 manager.tasks.push(Task {
                     id,
                     context,
                     _stack: stack,
+                    level: if level > 3 { 3 } else { level },
+                    sleeping: true,
+                    messages: ArrayQueue::new(Message::zero()),
                 });
+                // 新規タスクは起床させて、実行できるようにする。
+                manager.tasks[index].sleeping = false;
+                manager.push_runnable(index);
             }
         }
     }
     id
 }
 
-/// 次のタスクへ切り替える。配列を順に回す。
+pub fn current_id() -> u64 {
+    unsafe {
+        let Some(manager) = (*addr_of_mut!(MANAGER)).as_ref() else {
+            return MAIN_TASK;
+        };
+        manager.tasks[manager.current].id
+    }
+}
+
+/// 指定したタスクを眠らせる。実行中なら、別のタスクへ切り替える。
+pub fn sleep(id: u64) {
+    let enabled = interrupt::enabled();
+    interrupt::disable();
+    unsafe {
+        let Some(manager) = (*addr_of_mut!(MANAGER)).as_mut() else {
+            return;
+        };
+        let Some(index) = manager.index_of(id) else {
+            if enabled {
+                interrupt::enable();
+            }
+            return;
+        };
+        if manager.tasks[index].sleeping {
+            if enabled {
+                interrupt::enable();
+            }
+            return;
+        }
+        manager.tasks[index].sleeping = true;
+        manager.remove_runnable(index);
+        if index == manager.current {
+            manager.switch_to_next();
+        }
+    }
+    if enabled {
+        interrupt::enable();
+    }
+}
+
+/// 眠っているタスクを起こす。すでに動けるなら何もしない。
+pub fn wake(id: u64) {
+    let enabled = interrupt::enabled();
+    interrupt::disable();
+    unsafe {
+        if let Some(manager) = (*addr_of_mut!(MANAGER)).as_mut() {
+            if let Some(index) = manager.index_of(id) {
+                if manager.tasks[index].sleeping {
+                    manager.tasks[index].sleeping = false;
+                    manager.push_runnable(index);
+                }
+            }
+        }
+    }
+    if enabled {
+        interrupt::enable();
+    }
+}
+
+/// メッセージを積み、相手が眠っていれば起こす。
+/// 待ち行列は割り込みとタスクの両方から触るので、触る間は割り込みを止める。
+pub fn send_message(id: u64, message: Message) {
+    let enabled = interrupt::enabled();
+    interrupt::disable();
+    unsafe {
+        if let Some(manager) = (*addr_of_mut!(MANAGER)).as_mut() {
+            if let Some(index) = manager.index_of(id) {
+                let _ = manager.tasks[index].messages.push(message);
+                if manager.tasks[index].sleeping {
+                    manager.tasks[index].sleeping = false;
+                    manager.push_runnable(index);
+                }
+            }
+        }
+    }
+    if enabled {
+        interrupt::enable();
+    }
+}
+
+/// 自分の待ち行列から1件取る。空なら眠る。
+pub fn receive_message() -> Message {
+    loop {
+        interrupt::disable();
+        let message = unsafe {
+            let Some(manager) = (*addr_of_mut!(MANAGER)).as_mut() else {
+                interrupt::enable();
+                return Message::zero();
+            };
+            let current = manager.current;
+            manager.tasks[current].messages.pop()
+        };
+        if let Some(message) = message {
+            interrupt::enable();
+            return message;
+        }
+        // 空なので眠る。起こされて戻ってきたら、もう一度見る。
+        let id = current_id();
+        sleep(id);
+    }
+}
+
+/// 次のタスクへ切り替える。高い優先度があればそちらを先に動かす。
 pub fn switch_next() {
     unsafe {
         let Some(manager) = (*addr_of_mut!(MANAGER)).as_mut() else {
             return;
         };
-        if manager.tasks.len() <= 1 {
+        let current = manager.current;
+        if !manager.tasks[current].sleeping {
+            manager.remove_runnable(current);
+            manager.push_runnable(current);
+        }
+        manager.switch_to_next();
+    }
+}
+
+impl TaskManager {
+    fn index_of(&self, id: u64) -> Option<usize> {
+        let mut i = 0;
+        while i < self.tasks.len() {
+            if self.tasks[i].id == id {
+                return Some(i);
+            }
+            i += 1;
+        }
+        None
+    }
+
+    fn push_runnable(&mut self, index: usize) {
+        let level = self.tasks[index].level;
+        let len = self.runnable_len[level];
+        let mut i = 0;
+        while i < len {
+            if self.runnable[level][i] == index {
+                return;
+            }
+            i += 1;
+        }
+        if len < MAX_TASKS {
+            self.runnable[level][len] = index;
+            self.runnable_len[level] = len + 1;
+        }
+    }
+
+    fn remove_runnable(&mut self, index: usize) {
+        let level = self.tasks[index].level;
+        let len = self.runnable_len[level];
+        let mut i = 0;
+        while i < len {
+            if self.runnable[level][i] == index {
+                let mut j = i;
+                while j + 1 < len {
+                    self.runnable[level][j] = self.runnable[level][j + 1];
+                    j += 1;
+                }
+                self.runnable_len[level] = len - 1;
+                return;
+            }
+            i += 1;
+        }
+    }
+
+    fn pick_next(&self) -> usize {
+        let mut level = LEVELS;
+        while level > 0 {
+            level -= 1;
+            if self.runnable_len[level] > 0 {
+                return self.runnable[level][0];
+            }
+        }
+        self.current
+    }
+
+    fn switch_to_next(&mut self) {
+        let next = self.pick_next();
+        if next == self.current {
             return;
         }
-        let current = manager.current;
-        let next = if current + 1 == manager.tasks.len() {
-            0
-        } else {
-            current + 1
-        };
-        manager.current = next;
-        let current_ctx = &mut manager.tasks[current].context as *mut TaskContext;
-        let next_ctx = &manager.tasks[next].context as *const TaskContext;
+        let current = self.current;
+        self.current = next;
+        let current_ctx = &mut self.tasks[current].context as *mut TaskContext;
+        let next_ctx = &self.tasks[next].context as *const TaskContext;
         switch_context(current_ctx, next_ctx);
     }
 }

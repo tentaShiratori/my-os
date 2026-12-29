@@ -218,9 +218,14 @@ extern "C" fn timer_handler() {
 }
 
 /// tick を進め、期限が来たタイマをキューへ入れる。最後に必ず EOI を送る。
+/// 切り替え用の通知はメインの待ち行列へ入れず、EOI のあとでタスクを切り替える。
 extern "C" fn timer_interrupt() {
     crate::timer::on_interrupt();
     notify_end_of_interrupt();
+    // 論理タイマは 10 ミリ秒ごと。切り替えは 20 ミリ秒ごと。
+    if crate::task::ready() && crate::timer::tick() % 2 == 0 {
+        crate::task::switch_next();
+    }
 }
 
 unsafe fn read_mmio_u32(addr: u64) -> u32 {

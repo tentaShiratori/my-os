@@ -22,6 +22,7 @@ mod pci;
 mod queue;
 mod segment;
 mod stack;
+mod task;
 mod timer;
 mod window;
 mod xhci;
@@ -93,6 +94,11 @@ pub extern "sysv64" fn kernel_main_new_stack(
     // 0.5 秒ごとにカーソルを点滅させる。1 tick は 10 ミリ秒。
     timer::add_timer(timer::tick() + 50, BLINK_TIMER);
 
+    task::init();
+    task::new_task(task_b_entry, 8 * 1024);
+    task::new_task(idle_entry, 4096);
+    task::new_task(idle_entry, 4096);
+
     interrupt::enable();
 
     let mut text = TextBox::new();
@@ -119,6 +125,56 @@ pub extern "sysv64" fn kernel_main_new_stack(
             }
         }
     }
+}
+
+extern "C" fn task_b_entry() {
+    let mut count = 0u64;
+    loop {
+        count = count.wrapping_add(1);
+        draw_task_b(count);
+    }
+}
+
+extern "C" fn idle_entry() {
+    loop {
+        core::hint::spin_loop();
+    }
+}
+
+fn draw_task_b(count: u64) {
+    let id = task_b_window_id();
+    let mut buf = [0u8; 20];
+    let text = format_count(count, &mut buf);
+    // 描いている途中で切り替わらないように、短く割り込みを止める。
+    interrupt::disable();
+    layer::with_layers(|layers| {
+        let window = &mut layers.layer_mut(id).window;
+        window.fill_rect(24, 28, 8 * 12, 16, window::rgb(0xffffff));
+        window.write_string(
+            24,
+            28,
+            text,
+            window::rgb(0x000000),
+            Some(window::rgb(0xffffff)),
+            &font::FONT_UNSCII_16,
+        );
+        layers.draw_id(id);
+    });
+    interrupt::enable();
+}
+
+fn format_count(mut value: u64, buf: &mut [u8; 20]) -> &str {
+    if value == 0 {
+        buf[0] = b'0';
+        return unsafe { core::str::from_utf8_unchecked(&buf[..1]) };
+    }
+    let mut i = 20;
+    while value > 0 {
+        i -= 1;
+        buf[i] = b'0' + (value % 10) as u8;
+        value /= 10;
+    }
+    unsafe { core::str::from_utf8_unchecked(&buf[i..]) }
 }
 
 const BLINK_TIMER: i64 = 1;
@@ -297,6 +353,7 @@ fn setup_mouse_with_interrupt(device: &pci::PciDevice) -> Result<(), &'static st
 static mut MOUSE_LAYER: usize = 0;
 static mut MAIN_WINDOW: usize = 0;
 static mut TEXT_WINDOW: usize = 0;
+static mut TASK_B_WINDOW: usize = 0;
 
 fn mouse_layer_id() -> usize {
     unsafe { MOUSE_LAYER }
@@ -308,6 +365,10 @@ fn main_window_id() -> usize {
 
 fn text_window_id() -> usize {
     unsafe { TEXT_WINDOW }
+}
+
+fn task_b_window_id() -> usize {
+    unsafe { TASK_B_WINDOW }
 }
 
 fn setup_layers() {
@@ -330,6 +391,10 @@ fn setup_layers() {
     window::draw_window(&mut text_window, "Text Box");
     text_window.fill_rect(4, 24, 152, 24, window::rgb(0xffffff));
 
+    let mut task_b_window = Window::new(160, 68, format);
+    window::draw_window(&mut task_b_window, "Task B");
+    task_b_window.fill_rect(8, 28, 144, 32, window::rgb(0xffffff));
+
     let cursor_window = mouse::make_cursor_window();
 
     layer::init();
@@ -341,11 +406,14 @@ fn setup_layers() {
         // テキストボックスは、マウスのすぐ下の最前面にする。
         let text_id = layers.add(Layer::new(text_window, 280, 200));
         layers.set_draggable(text_id, true);
+        let task_b_id = layers.add(Layer::new(task_b_window, 480, 120));
+        layers.set_draggable(task_b_id, true);
         let mouse_id = layers.add(Layer::new(cursor_window, 200, 160));
         unsafe {
             MOUSE_LAYER = mouse_id;
             MAIN_WINDOW = main_id;
             TEXT_WINDOW = text_id;
+            TASK_B_WINDOW = task_b_id;
         }
         console::attach_window(console_id);
         layers.draw_all();

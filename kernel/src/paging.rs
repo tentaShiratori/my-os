@@ -112,6 +112,15 @@ unsafe fn alloc_extra() -> *mut PageTable {
     table
 }
 
+/// いまのページテーブルの番地。タスク切り替えで保存する。
+pub fn current_cr3() -> u64 {
+    let value: u64;
+    unsafe {
+        core::arch::asm!("mov {}, cr3", out(reg) value, options(nomem, nostack, preserves_flags));
+    }
+    value
+}
+
 pub fn table_range() -> (u64, u64) {
     let start = addr_of!(PML4) as u64;
     let end = addr_of!(PAGE_DIRS) as u64 + core::mem::size_of::<[PageTable; PAGE_DIR_COUNT]>() as u64;

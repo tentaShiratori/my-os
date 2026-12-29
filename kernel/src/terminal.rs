@@ -157,7 +157,7 @@ pub fn start_live() {
 /// ターミナルのタスク。キーと点滅を受け取る。
 pub extern "C" fn task_entry() {
     loop {
-        if let Some((ascii, keycode)) = mainloop::take_pending_key() {
+        if let Some((ascii, keycode, _)) = mainloop::take_pending_key() {
             input_key(ascii, keycode);
             continue;
         }
@@ -167,7 +167,7 @@ pub extern "C" fn task_entry() {
         }
         match task::receive_message() {
             Message::Timer { value } if value == BLINK => blink(),
-            Message::Key { ascii, keycode } => input_key(ascii, keycode),
+            Message::Key { ascii, keycode, .. } => input_key(ascii, keycode),
             _ => {}
         }
     }

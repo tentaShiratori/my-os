@@ -8,7 +8,7 @@ cd "$root"
 # ルートの設定はカーネル用なので、アプリでは打ち消す。
 export RUSTFLAGS="-C relocation-model=static -C code-model=large -C link-arg=-Tapps/linker.ld"
 
-apps=(onlyhlt rpn fault winhello large)
+apps=(onlyhlt rpn fault winhello large stars lines)
 for app in "${apps[@]}"; do
   cargo build --release -p "$app" --target x86_64-unknown-none
 done

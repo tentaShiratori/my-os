@@ -99,7 +99,8 @@ pub extern "sysv64" fn kernel_main_new_stack(
 
     // xHCI の初期化は、タスクを用意したあとで行う。
     task::init();
-    let terminal_task = task::new_task(terminal::task_entry, 8 * 1024, 1);
+    // アプリの syscall はこのタスクのスタックで動く。描画で足りるよう広めに取る。
+    let terminal_task = task::new_task(terminal::task_entry, 64 * 1024, 1);
     task::new_task(idle_entry, 4096, 0);
     terminal::set_task(terminal_task);
     terminal::bind_layer_task(terminal::layer_id(), terminal_task);
@@ -139,7 +140,11 @@ pub extern "sysv64" fn kernel_main_new_stack(
                     timer::add_timer(timer::tick() + 50, BLINK_TIMER);
                 }
             }
-            mainloop::Message::Key { ascii, keycode } => {
+            mainloop::Message::Key {
+                ascii,
+                keycode,
+                modifier,
+            } => {
                 let active = active_layer();
                 if active == Some(text_window_id()) {
                     text.input(ascii);
@@ -149,7 +154,14 @@ pub extern "sysv64" fn kernel_main_new_stack(
                     // アクティブな窓にタスクが結びついていれば、そこへキーを送る。
                     let dest = terminal::task_for_layer(layer);
                     if dest != 0 {
-                        task::send_message(dest, mainloop::Message::Key { ascii, keycode });
+                        task::send_message(
+                            dest,
+                            mainloop::Message::Key {
+                                ascii,
+                                keycode,
+                                modifier,
+                            },
+                        );
                     } else if ascii != 0 {
                         printk!("key {}\n", ascii as char);
                     }

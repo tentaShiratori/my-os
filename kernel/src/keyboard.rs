@@ -4,8 +4,10 @@
 //! Shift を押しているときは、大文字と記号の表を使う。
 
 /// 修飾キー。下位から LCtrl, LShift, LAlt, LGUI, RCtrl, RShift, RAlt, RGUI。
+pub const MOD_LCTRL: u8 = 0x01;
 pub const MOD_LSHIFT: u8 = 0x02;
 pub const MOD_RSHIFT: u8 = 0x20;
+pub const MOD_RCTRL: u8 = 0x10;
 
 const NORMAL: [u8; 256] = make_normal();
 const SHIFTED: [u8; 256] = make_shifted();

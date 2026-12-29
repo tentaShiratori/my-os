@@ -8,7 +8,28 @@ use common::VolumeImage;
 use core::ptr::addr_of_mut;
 
 const ATTR_VOLUME: u8 = 0x08;
+const ATTR_DIRECTORY: u8 = 0x10;
 const ATTR_LONG_NAME: u8 = 0x0f;
+
+/// ディレクトリの1件。名前は短い名前。
+#[derive(Clone, Copy)]
+pub struct EntryInfo {
+    pub name: [u8; 13],
+    pub name_len: usize,
+    pub attr: u8,
+    pub cluster: u32,
+    pub size: u32,
+}
+
+impl EntryInfo {
+    pub fn is_dir(&self) -> bool {
+        self.attr & ATTR_DIRECTORY != 0
+    }
+
+    pub fn name_str(&self) -> &str {
+        unsafe { core::str::from_utf8_unchecked(&self.name[..self.name_len]) }
+    }
+}
 
 struct Fat {
     image: &'static [u8],
@@ -51,48 +72,145 @@ pub fn init(volume: &VolumeImage) -> Result<(), &'static str> {
     Ok(())
 }
 
-/// ルートの短い名前を、1件ずつ渡す。クラスタの鎖を最後までたどる。
-pub fn for_each_root_name(mut f: impl FnMut(&str)) {
+/// ルートディレクトリのクラスタ。
+pub fn root_cluster() -> u32 {
+    let Some(fat) = (unsafe { (*addr_of_mut!(FAT)).as_ref() }) else {
+        return 2;
+    };
+    if fat.root_cluster < 2 {
+        2
+    } else {
+        fat.root_cluster
+    }
+}
+
+/// パスをたどる。戻り値は、見つかったエントリと、途中または末尾に `/` があったか。
+/// 先頭の `/` はルート。カレントディレクトリは無いので、相対パスもルートから探す。
+pub fn find_path(path: &str) -> (Option<EntryInfo>, bool) {
+    let Some(fat) = (unsafe { (*addr_of_mut!(FAT)).as_ref() }) else {
+        return (None, false);
+    };
+    let bytes = path.as_bytes();
+    let mut i = 0usize;
+    if i < bytes.len() && bytes[i] == b'/' {
+        i += 1;
+    }
+    let mut dir = root_cluster();
+    let mut current = EntryInfo {
+        name: [0; 13],
+        name_len: 0,
+        attr: ATTR_DIRECTORY,
+        cluster: dir,
+        size: 0,
+    };
+    if i >= bytes.len() {
+        return (Some(current), path.starts_with('/'));
+    }
+    loop {
+        let start = i;
+        while i < bytes.len() && bytes[i] != b'/' {
+            i += 1;
+        }
+        let element = &path[start..i];
+        let post_slash = i < bytes.len() && bytes[i] == b'/';
+        if post_slash {
+            i += 1;
+        }
+        if element.is_empty() {
+            return (Some(current), true);
+        }
+        let Some(found) = fat.find_in_dir(dir, element) else {
+            return (None, post_slash || i < bytes.len());
+        };
+        current = found;
+        if i >= bytes.len() {
+            return (Some(found), post_slash);
+        }
+        if !found.is_dir() {
+            return (None, true);
+        }
+        dir = found.cluster;
+    }
+}
+
+/// ディレクトリの中身を、1件ずつ渡す。`.` と `..` は飛ばす。
+pub fn for_each_in_dir(cluster: u32, mut f: impl FnMut(&EntryInfo)) {
     let Some(fat) = (unsafe { (*addr_of_mut!(FAT)).as_ref() }) else {
         return;
     };
-    fat.for_each_entry(|entry| {
-        let attr = entry[11];
-        if entry[0] != 0xe5 && attr != ATTR_LONG_NAME {
-            let mut name = [0u8; 13];
-            let len = short_name(entry, attr, &mut name);
-            if len > 0 {
-                let text = unsafe { core::str::from_utf8_unchecked(&name[..len]) };
-                f(text);
+    fat.for_each_entry(cluster, |entry| {
+        if let Some(info) = entry_info(entry) {
+            let name = info.name_str();
+            if name != "." && name != ".." {
+                f(&info);
             }
         }
         true
     });
 }
 
-/// ルートからファイルを探し、中身を返す。名前の大文字小文字は区別しない。
-pub fn read_file(name: &str) -> Option<Vec<u8>> {
-    let fat = unsafe { (*addr_of_mut!(FAT)).as_ref() }?;
-    let want = to_short_name(name)?;
-    let mut found_cluster = 0u32;
-    let mut found_size = 0u32;
-    let mut found = false;
-    fat.for_each_entry(|entry| {
-        if entry[0] == 0xe5 || entry[11] == ATTR_LONG_NAME {
-            return true;
-        }
-        if entry[..11] == want {
-            found_cluster = cluster_of(entry);
-            found_size = read_u32(entry, 28);
-            found = true;
-            return false;
-        }
-        true
-    });
-    if !found {
+/// パスのファイルを、まるごと読む。ディレクトリなら `None`。
+pub fn read_file(path: &str) -> Option<Vec<u8>> {
+    let (found, post_slash) = find_path(path);
+    let entry = found?;
+    if post_slash || entry.is_dir() {
         return None;
     }
-    Some(fat.read_chain(found_cluster, found_size as usize))
+    let fat = unsafe { (*addr_of_mut!(FAT)).as_ref() }?;
+    Some(fat.read_chain(entry.cluster, entry.size as usize))
+}
+
+/// ファイルの `offset` から、最大 `out.len()` バイト読む。読めた長さを返す。
+pub fn read_at(first_cluster: u32, file_size: u32, offset: u32, out: &mut [u8]) -> usize {
+    let Some(fat) = (unsafe { (*addr_of_mut!(FAT)).as_ref() }) else {
+        return 0;
+    };
+    if offset >= file_size || out.is_empty() {
+        return 0;
+    }
+    let mut remain = (file_size - offset) as usize;
+    if remain > out.len() {
+        remain = out.len();
+    }
+    let cluster_bytes = fat.cluster_bytes();
+    let mut cluster = first_cluster;
+    let mut skip = offset as usize;
+    while skip >= cluster_bytes && cluster >= 2 && cluster < 0x0fff_fff8 {
+        cluster = fat.next_cluster(cluster);
+        skip -= cluster_bytes;
+    }
+    let mut written = 0usize;
+    while written < remain && cluster >= 2 && cluster < 0x0fff_fff8 {
+        let start = fat.cluster_offset(cluster) + skip;
+        let chunk = cluster_bytes - skip;
+        let mut i = 0;
+        while i < chunk && written < remain && start + i < fat.image.len() {
+            out[written] = fat.image[start + i];
+            written += 1;
+            i += 1;
+        }
+        cluster = fat.next_cluster(cluster);
+        skip = 0;
+    }
+    written
+}
+
+fn entry_info(entry: &[u8]) -> Option<EntryInfo> {
+    if entry[0] == 0x00 || entry[0] == 0xe5 || entry[11] == ATTR_LONG_NAME {
+        return None;
+    }
+    let mut name = [0u8; 13];
+    let name_len = short_name(entry, entry[11], &mut name);
+    if name_len == 0 {
+        return None;
+    }
+    Some(EntryInfo {
+        name,
+        name_len,
+        attr: entry[11],
+        cluster: cluster_of(entry),
+        size: read_u32(entry, 28),
+    })
 }
 
 impl Fat {
@@ -119,11 +237,27 @@ impl Fat {
         read_u32(self.image, offset) & 0x0fff_ffff
     }
 
-    fn for_each_entry(&self, mut f: impl FnMut(&[u8]) -> bool) {
-        let mut cluster = if self.root_cluster < 2 {
+    fn find_in_dir(&self, cluster: u32, name: &str) -> Option<EntryInfo> {
+        let want = to_short_name(name)?;
+        let mut found = None;
+        self.for_each_entry(cluster, |entry| {
+            if entry[0] == 0xe5 || entry[11] == ATTR_LONG_NAME {
+                return true;
+            }
+            if entry[..11] == want {
+                found = entry_info(entry);
+                return false;
+            }
+            true
+        });
+        found
+    }
+
+    fn for_each_entry(&self, start_cluster: u32, mut f: impl FnMut(&[u8]) -> bool) {
+        let mut cluster = if start_cluster < 2 {
             2
         } else {
-            self.root_cluster
+            start_cluster
         };
         let bytes = self.cluster_bytes();
         loop {

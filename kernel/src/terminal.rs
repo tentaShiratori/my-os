@@ -533,7 +533,7 @@ fn execute_line(line: &[u8; LINE_MAX], len: usize) {
         return;
     }
     if cmd == b"ls" {
-        ls();
+        ls(&line[arg_start..len]);
         return;
     }
     if cmd == b"cat" {
@@ -646,11 +646,35 @@ fn print_u32(mut value: u32) {
     print_bytes(&buf[i..]);
 }
 
-fn ls() {
-    crate::fat::for_each_root_name(|name| {
-        print_str(name);
+/// 引数が無ければルート、ディレクトリなら中身、ファイルなら名前だけを出す。
+fn ls(path: &[u8]) {
+    let text = if path.is_empty() {
+        "/"
+    } else {
+        unsafe { core::str::from_utf8_unchecked(path) }
+    };
+    let (found, post_slash) = crate::fat::find_path(text);
+    let Some(entry) = found else {
+        print_str("no such file: ");
+        print_bytes(path);
         newline();
-    });
+        return;
+    };
+    if entry.is_dir() {
+        crate::fat::for_each_in_dir(entry.cluster, |child| {
+            print_str(child.name_str());
+            newline();
+        });
+        return;
+    }
+    if post_slash {
+        print_str("not a directory: ");
+        print_bytes(path);
+        newline();
+        return;
+    }
+    print_str(entry.name_str());
+    newline();
 }
 
 fn lspci() {

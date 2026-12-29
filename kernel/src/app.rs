@@ -24,14 +24,45 @@ const STACK_TOP: u64 = 0xffff_ffff_ffff_f000;
 /// ファイルを探して実行する。見つかれば、終了コード。無ければ `None`。
 /// アプリは終了システムコールで、ここへ戻ってくる。
 pub fn run(name: &str, args: &[&str]) -> Option<i32> {
-    let file = fat::read_file(name)?;
+    let file = load_app(name)?;
     // メッセージ待ちのあとで割り込みが止まっていると、アプリ中の割り込みも止まる。
     interrupt::enable();
     // ELF 以外はリング0で動いてしまうので、実行しない。
     if file.len() < 4 || file[0] != 0x7f || file[1] != b'E' || file[2] != b'L' || file[3] != b'F' {
         return Some(-1);
     }
-    Some(run_elf(&file, args))
+    let ret = run_elf(&file, args);
+    crate::task::close_all_files();
+    Some(ret)
+}
+
+/// 指定のパスを探す。`/` が無い名前は、`/apps` の中も探す。
+fn load_app(name: &str) -> Option<alloc::vec::Vec<u8>> {
+    if let Some(file) = fat::read_file(name) {
+        return Some(file);
+    }
+    let bytes = name.as_bytes();
+    let mut has_slash = false;
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'/' {
+            has_slash = true;
+            break;
+        }
+        i += 1;
+    }
+    if has_slash {
+        return None;
+    }
+    let mut path = [0u8; 32];
+    let prefix = b"/apps/";
+    if prefix.len() + bytes.len() >= path.len() {
+        return None;
+    }
+    path[..prefix.len()].copy_from_slice(prefix);
+    path[prefix.len()..prefix.len() + bytes.len()].copy_from_slice(bytes);
+    let text = unsafe { core::str::from_utf8_unchecked(&path[..prefix.len() + bytes.len()]) };
+    fat::read_file(text)
 }
 
 fn run_elf(file: &[u8], args: &[&str]) -> i32 {

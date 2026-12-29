@@ -8,13 +8,15 @@ cd "$root"
 # ルートの設定はカーネル用なので、アプリでは打ち消す。
 export RUSTFLAGS="-C relocation-model=static -C code-model=large -C link-arg=-Tapps/linker.ld"
 
-apps=(onlyhlt rpn fault winhello large stars lines eye paint timer cube blocks)
+apps=(onlyhlt rpn fault winhello large stars lines eye paint timer cube blocks readfile grep)
 for app in "${apps[@]}"; do
   cargo build --release -p "$app" --target x86_64-unknown-none
 done
 
-mkdir -p esp
+mkdir -p esp/apps
 for app in "${apps[@]}"; do
-  cp "target/x86_64-unknown-none/release/$app" "esp/$app"
+  # 以前の章でルートへ置いた分が残っていれば消す。
+  rm -f "esp/$app"
+  cp "target/x86_64-unknown-none/release/$app" "esp/apps/$app"
 done
-echo "アプリを esp に置きました: ${apps[*]}"
+echo "アプリを esp/apps に置きました: ${apps[*]}"

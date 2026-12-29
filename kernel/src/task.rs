@@ -99,6 +99,28 @@ pub struct Task {
     os_stack_slot: u64,
     /// このタスクのアプリが使っているフレーム。
     app_frames: Vec<u64>,
+    /// アプリが開いたファイル。添字 0 は fd 3。
+    files: [OpenFile; 8],
+}
+
+/// アプリから見えるファイル。読み位置は OS が持つ。
+#[derive(Clone, Copy)]
+pub struct OpenFile {
+    pub used: bool,
+    pub first_cluster: u32,
+    pub size: u32,
+    pub offset: u32,
+}
+
+impl OpenFile {
+    const fn empty() -> Self {
+        Self {
+            used: false,
+            first_cluster: 0,
+            size: 0,
+            offset: 0,
+        }
+    }
 }
 
 pub struct TaskManager {
@@ -130,6 +152,7 @@ pub fn init() {
             messages: ArrayQueue::new(Message::zero()),
             os_stack_slot: 0,
             app_frames: Vec::new(),
+            files: [OpenFile::empty(); 8],
         };
         NEXT_ID = 2;
         let mut manager = TaskManager {
@@ -194,6 +217,7 @@ pub fn new_task(entry: extern "C" fn(), stack_size: usize, level: usize) -> u64 
                     messages: ArrayQueue::new(Message::zero()),
                     os_stack_slot: 0,
                     app_frames: Vec::new(),
+                    files: [OpenFile::empty(); 8],
                 });
                 // 新規タスクは起床させて、実行できるようにする。
                 manager.tasks[index].sleeping = false;
@@ -226,6 +250,70 @@ pub fn push_app_frame(frame: u64) -> bool {
         }
         manager.tasks[current].app_frames.push(frame);
         true
+    }
+}
+
+/// 空きの fd を探し、ファイルを登録する。戻り値は fd。空きが無ければ 0。
+pub fn alloc_fd(first_cluster: u32, size: u32) -> u64 {
+    unsafe {
+        let Some(manager) = (*addr_of_mut!(MANAGER)).as_mut() else {
+            return 0;
+        };
+        let current = manager.current;
+        let mut i = 0;
+        while i < 8 {
+            if !manager.tasks[current].files[i].used {
+                manager.tasks[current].files[i] = OpenFile {
+                    used: true,
+                    first_cluster,
+                    size,
+                    offset: 0,
+                };
+                // 0, 1, 2 は標準入出力のために空けておく。
+                return (i as u64) + 3;
+            }
+            i += 1;
+        }
+        0
+    }
+}
+
+/// fd のファイルを返す。
+pub fn file_of(fd: u64) -> Option<OpenFile> {
+    if fd < 3 || fd >= 11 {
+        return None;
+    }
+    unsafe {
+        let manager = (*addr_of_mut!(MANAGER)).as_ref()?;
+        let file = manager.tasks[manager.current].files[(fd - 3) as usize];
+        if file.used {
+            Some(file)
+        } else {
+            None
+        }
+    }
+}
+
+/// fd の読み位置を進める。
+pub fn advance_fd(fd: u64, bytes: u32) {
+    if fd < 3 || fd >= 11 {
+        return;
+    }
+    unsafe {
+        if let Some(manager) = (*addr_of_mut!(MANAGER)).as_mut() {
+            let file = &mut manager.tasks[manager.current].files[(fd - 3) as usize];
+            file.offset = file.offset.saturating_add(bytes);
+        }
+    }
+}
+
+/// いまのタスクが開いたファイルを、すべて閉じる。
+pub fn close_all_files() {
+    unsafe {
+        if let Some(manager) = (*addr_of_mut!(MANAGER)).as_mut() {
+            let current = manager.current;
+            manager.tasks[current].files = [OpenFile::empty(); 8];
+        }
     }
 }
 

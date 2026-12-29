@@ -34,6 +34,10 @@ pub const SYS_CLOSE_WINDOW: u64 = 0x8000_0009;
 pub const SYS_READ_EVENT: u64 = 0x8000_000a;
 /// アプリ用のタイマを作る。
 pub const SYS_CREATE_TIMER: u64 = 0x8000_000b;
+/// ファイルを開く。
+pub const SYS_OPEN_FILE: u64 = 0x8000_000c;
+/// ファイルを読む。
+pub const SYS_READ_FILE: u64 = 0x8000_000d;
 
 /// この旗をレイヤ番号に足すと、描いたあとすぐには画面へ写さない。
 pub const LAYER_NO_REDRAW: u64 = 1 << 32;
@@ -300,6 +304,58 @@ pub fn read_event(events: &mut [AppEvent]) -> Result<u64, u64> {
         0,
         0,
     ))
+}
+
+/// ファイルを開く。パスは末尾 0 の文字列。成功すると fd を返す。
+pub fn open(path: *const u8, flags: u64) -> Result<u64, u64> {
+    check(syscall(SYS_OPEN_FILE, path as u64, flags, 0, 0, 0, 0))
+}
+
+/// 文字列のパスでファイルを開く。
+pub fn open_path(path: &str, flags: u64) -> Result<u64, u64> {
+    static mut PATH: [u8; 64] = [0; 64];
+    let bytes = path.as_bytes();
+    let mut len = bytes.len();
+    if len > 63 {
+        len = 63;
+    }
+    unsafe {
+        let buf = &mut *core::ptr::addr_of_mut!(PATH);
+        let mut i = 0;
+        while i < len {
+            buf[i] = bytes[i];
+            i += 1;
+        }
+        buf[len] = 0;
+        open(buf.as_ptr(), flags)
+    }
+}
+
+/// fd から読む。戻り値は読めたバイト数。0 なら終わり。
+pub fn read(fd: u64, buf: &mut [u8]) -> Result<u64, u64> {
+    check(syscall(
+        SYS_READ_FILE,
+        fd,
+        buf.as_mut_ptr() as u64,
+        buf.len() as u64,
+        0,
+        0,
+        0,
+    ))
+}
+
+/// 仮のヒープ。4096 バイトの静的な並びから、前へ進めるだけ。
+pub fn sbrk(size: usize) -> *mut u8 {
+    static mut HEAP: [u8; 4096] = [0; 4096];
+    static mut USED: usize = 0;
+    unsafe {
+        if USED + size > 4096 {
+            return core::ptr::null_mut();
+        }
+        let ptr = core::ptr::addr_of_mut!(HEAP).cast::<u8>().add(USED);
+        USED += size;
+        ptr
+    }
 }
 
 /// 引数の文字列を読む。長すぎるときは途中で切る。

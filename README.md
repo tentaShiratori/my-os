@@ -2,7 +2,7 @@
 
 x86-64 の PC で、OS を介さずに UEFI からプログラムを起動する学習用リポジトリです。
 
-いま入っているのは、第 2 章から第 11 章に相当する内容です。
+いま入っているのは、第 2 章から第 12 章に相当する内容です。
 
 - 第 2 章: UEFI アプリがメモリマップを取得し、ファイルへ保存する（履歴上の実装）
 - 第 3 章: ブートローダがカーネルを読み込み、両方からフレームバッファへピクセルを描く
@@ -14,6 +14,7 @@ x86-64 の PC で、OS を介さずに UEFI からプログラムを起動する
 - 第 9 章: ヒープ、ウィンドウの重ね合わせ、APIC タイマによる描画時間の計測
 - 第 10 章: 枠付きウィンドウ、部分的な再描画、裏画面、マウスでのドラッグ
 - 第 11 章: Local APIC タイマ、論理タイマ、UEFI から渡す ACPI の RSDP
+- 第 12 章: PM タイマによる周波数測定、USB キーボード、テキストボックス
 
 UEFI の型と定数には [r-efi](https://crates.io/crates/r-efi) を使います。選んだ理由と、EDK II との関係は [docs/uefi-and-r-efi.md](docs/uefi-and-r-efi.md) に書いてあります。
 
@@ -62,7 +63,7 @@ mise run run
 
 QEMU の場所は自動で探します。Windows では PATH に無くても、`C:\Program Files\qemu\qemu-system-x86_64.exe` を見ます。見つからないときは、環境変数 `QEMU` と `OVMF_CODE` にパスを入れてください。Windows の QEMU には `edk2-x86_64-code.fd` があっても、変数ファイルの雛形 `edk2-i386-vars.fd` が無いことがあります。そのときは `mise run run` が `qemu-img create -f raw edk2-vars.fd 540672` で書き込み用の変数ファイルを作ります。
 
-第 6 章以降の USB マウス用に、起動時は常に `-device qemu-xhci,id=xhci -device usb-mouse,bus=xhci.0` を付けます。第 9 章のヒープは約 128MiB 使うので、QEMU のメモリは `-m 512M` にしています。既定の 128MiB では、カーネルやページテーブルを除くとヒープが入りません。
+第 6 章以降の USB マウス用に `-device qemu-xhci,id=xhci -device usb-mouse,bus=xhci.0` を付けます。第 12 章以降は、同じバスに `-device usb-kbd,bus=xhci.0` も付けます。第 9 章のヒープは約 128MiB 使うので、QEMU のメモリは `-m 512M` にしています。既定の 128MiB では、カーネルやページテーブルを除くとヒープが入りません。
 
 ## 必要なもの（Windows）
 

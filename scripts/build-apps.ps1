@@ -11,6 +11,8 @@ cargo build --release -p onlyhlt --target x86_64-unknown-none
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 cargo build --release -p rpn --target x86_64-unknown-none
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+cargo build --release -p fault --target x86_64-unknown-none
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 New-Item -ItemType Directory -Force -Path "esp" | Out-Null
 Copy-Item -LiteralPath "target\x86_64-unknown-none\release\onlyhlt.exe" -Destination "esp\onlyhlt" -Force -ErrorAction SilentlyContinue
@@ -21,5 +23,9 @@ Copy-Item -LiteralPath "target\x86_64-unknown-none\release\rpn.exe" -Destination
 if (-not (Test-Path -LiteralPath "esp\rpn")) {
     Copy-Item -LiteralPath "target\x86_64-unknown-none\release\rpn" -Destination "esp\rpn" -Force
 }
+Copy-Item -LiteralPath "target\x86_64-unknown-none\release\fault.exe" -Destination "esp\fault" -Force -ErrorAction SilentlyContinue
+if (-not (Test-Path -LiteralPath "esp\fault")) {
+    Copy-Item -LiteralPath "target\x86_64-unknown-none\release\fault" -Destination "esp\fault" -Force
+}
 
-Write-Host "アプリを esp に置きました: onlyhlt と rpn"
+Write-Host "アプリを esp に置きました: onlyhlt と rpn と fault"

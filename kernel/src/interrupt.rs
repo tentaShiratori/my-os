@@ -4,6 +4,7 @@
 //! Rust の安定版には同じ属性が無いので、入口だけを短いアセンブリで書き、
 //! 本体は普通の Rust 関数にする。
 
+use crate::printk;
 use core::arch::{asm, naked_asm};
 use core::ptr::addr_of;
 
@@ -123,6 +124,7 @@ pub fn init(code_selector: u16) {
         }
         idt[XHCI_VECTOR as usize].set_handler(xhci_handler as *const () as u64, code_selector);
         idt[TIMER_VECTOR as usize].set_handler(timer_handler as *const () as u64, code_selector);
+        register_exceptions(&mut *idt, code_selector);
 
         let idtr = Idtr {
             limit: (core::mem::size_of::<[IdtEntry; IDT_LEN]>() - 1) as u16,
@@ -153,6 +155,211 @@ fn enable_local_apic() {
 #[unsafe(naked)]
 extern "C" fn default_handler() {
     naked_asm!("iretq");
+}
+
+/// 例外の入口を IDT に登録する。
+/// エラーコード付きは 8, 10-14, 17。それ以外は CPU がエラーコードを積まない。
+fn register_exceptions(idt: &mut [IdtEntry; IDT_LEN], code_selector: u16) {
+    idt[0].set_handler(exc0 as *const () as u64, code_selector);
+    idt[1].set_handler(exc1 as *const () as u64, code_selector);
+    idt[3].set_handler(exc3 as *const () as u64, code_selector);
+    idt[4].set_handler(exc4 as *const () as u64, code_selector);
+    idt[5].set_handler(exc5 as *const () as u64, code_selector);
+    idt[6].set_handler(exc6 as *const () as u64, code_selector);
+    idt[7].set_handler(exc7 as *const () as u64, code_selector);
+    idt[8].set_handler(exc8 as *const () as u64, code_selector);
+    idt[10].set_handler(exc10 as *const () as u64, code_selector);
+    idt[11].set_handler(exc11 as *const () as u64, code_selector);
+    idt[12].set_handler(exc12 as *const () as u64, code_selector);
+    idt[13].set_handler(exc13 as *const () as u64, code_selector);
+    idt[14].set_handler(exc14 as *const () as u64, code_selector);
+    idt[16].set_handler(exc16 as *const () as u64, code_selector);
+    idt[17].set_handler(exc17 as *const () as u64, code_selector);
+    idt[18].set_handler(exc18 as *const () as u64, code_selector);
+    idt[19].set_handler(exc19 as *const () as u64, code_selector);
+    idt[20].set_handler(exc20 as *const () as u64, code_selector);
+}
+
+macro_rules! exception_no_error {
+    ($name:ident, $vector:expr) => {
+        #[unsafe(naked)]
+        extern "C" fn $name() {
+            naked_asm!(
+                "mov rdi, rsp",
+                "mov rsi, 0",
+                "mov rdx, {vector}",
+                "call {handler}",
+                "2:",
+                "hlt",
+                "jmp 2b",
+                vector = const $vector,
+                handler = sym on_exception,
+            );
+        }
+    };
+}
+
+macro_rules! exception_with_error {
+    ($name:ident, $vector:expr) => {
+        #[unsafe(naked)]
+        extern "C" fn $name() {
+            naked_asm!(
+                "mov rdi, rsp",
+                "mov rsi, 1",
+                "mov rdx, {vector}",
+                "call {handler}",
+                "2:",
+                "hlt",
+                "jmp 2b",
+                vector = const $vector,
+                handler = sym on_exception,
+            );
+        }
+    };
+}
+
+exception_no_error!(exc0, 0);
+exception_no_error!(exc1, 1);
+exception_no_error!(exc3, 3);
+exception_no_error!(exc4, 4);
+exception_no_error!(exc5, 5);
+exception_no_error!(exc6, 6);
+exception_no_error!(exc7, 7);
+exception_with_error!(exc8, 8);
+exception_with_error!(exc10, 10);
+exception_with_error!(exc11, 11);
+exception_with_error!(exc12, 12);
+exception_with_error!(exc13, 13);
+exception_with_error!(exc14, 14);
+exception_no_error!(exc16, 16);
+exception_with_error!(exc17, 17);
+exception_no_error!(exc18, 18);
+exception_no_error!(exc19, 19);
+exception_no_error!(exc20, 20);
+
+/// 例外の名前、止まった場所、スタックを画面の右上へ出す。
+extern "sysv64" fn on_exception(frame: u64, has_error: u64, vector: u64) {
+    disable();
+    let (error, rip, cs, rflags, rsp, ss) = unsafe { read_exception_frame(frame, has_error != 0) };
+    let name = exception_name(vector);
+    let cr2: u64;
+    unsafe {
+        core::arch::asm!("mov {}, cr2", out(reg) cr2, options(nomem, nostack, preserves_flags));
+    }
+    printk!(
+        "{} CS:RIP={:#x}:{:#x} RFLAGS={:#x} SS:RSP={:#x}:{:#x} err={:#x} CR2={:#x}\n",
+        name,
+        cs,
+        rip,
+        rflags,
+        ss,
+        rsp,
+        error,
+        cr2
+    );
+
+    let (width, _) = crate::graphics::screen_size();
+    let x = if width > 360 { width - 360 } else { 0 };
+    let white = common::PixelColor::new(255, 255, 255);
+    crate::font::write_string(x, 8, name, white, &crate::font::FONT_UNSCII_16);
+    draw_hex_line(x, 28, "CS:RIP", cs, rip);
+    draw_hex_line(x, 48, "RFLAGS", rflags, 0);
+    draw_hex_line(x, 68, "SS:RSP", ss, rsp);
+}
+
+unsafe fn read_exception_frame(frame: u64, has_error: bool) -> (u64, u64, u64, u64, u64, u64) {
+    let ptr = frame as *const u64;
+    if has_error {
+        (
+            *ptr,
+            *ptr.add(1),
+            *ptr.add(2),
+            *ptr.add(3),
+            *ptr.add(4),
+            *ptr.add(5),
+        )
+    } else {
+        (
+            0,
+            *ptr,
+            *ptr.add(1),
+            *ptr.add(2),
+            *ptr.add(3),
+            *ptr.add(4),
+        )
+    }
+}
+
+fn exception_name(vector: u64) -> &'static str {
+    match vector {
+        0 => "#DE",
+        1 => "#DB",
+        3 => "#BP",
+        4 => "#OF",
+        5 => "#BR",
+        6 => "#UD",
+        7 => "#NM",
+        8 => "#DF",
+        10 => "#TS",
+        11 => "#NP",
+        12 => "#SS",
+        13 => "#GP",
+        14 => "#PF",
+        16 => "#MF",
+        17 => "#AC",
+        18 => "#MC",
+        19 => "#XM",
+        20 => "#VE",
+        _ => "#??",
+    }
+}
+
+fn draw_hex_line(x: u32, y: u32, label: &str, first: u64, second: u64) {
+    let mut buf = [0u8; 48];
+    let mut n = 0usize;
+    for byte in label.as_bytes() {
+        buf[n] = *byte;
+        n += 1;
+    }
+    buf[n] = b' ';
+    n += 1;
+    n = write_hex(&mut buf, n, first);
+    if second != 0 || label.as_bytes() != b"RFLAGS" {
+        buf[n] = b':';
+        n += 1;
+        n = write_hex(&mut buf, n, second);
+    }
+    let text = unsafe { core::str::from_utf8_unchecked(&buf[..n]) };
+    crate::font::write_string(
+        x,
+        y,
+        text,
+        common::PixelColor::new(255, 220, 80),
+        &crate::font::FONT_UNSCII_16,
+    );
+}
+
+fn write_hex(buf: &mut [u8; 48], mut n: usize, mut value: u64) -> usize {
+    buf[n] = b'0';
+    n += 1;
+    buf[n] = b'x';
+    n += 1;
+    let mut started = false;
+    let mut shift = 60;
+    loop {
+        let digit = ((value >> shift) & 0xf) as u8;
+        if digit != 0 || started || shift == 0 {
+            started = true;
+            buf[n] = if digit < 10 { b'0' + digit } else { b'a' + digit - 10 };
+            n += 1;
+        }
+        if shift == 0 {
+            break;
+        }
+        shift -= 4;
+        let _ = &mut value;
+    }
+    n
 }
 
 /// xHCI 割り込みの入口。レジスタを退避してから Rust の処理を呼ぶ。

@@ -1,5 +1,5 @@
 [workspace]
-members = ["common", "bootloader", "kernel", "tools/fatimg", "apps/onlyhlt", "apps/rpn"]
+members = ["common", "bootloader", "kernel", "tools/fatimg", "apps/onlyhlt", "apps/rpn", "apps/fault"]
 resolver = "2"
 
 [profile.dev]

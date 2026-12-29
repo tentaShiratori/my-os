@@ -10,8 +10,10 @@ export RUSTFLAGS="-C relocation-model=static -C code-model=large -C link-arg=-Ta
 
 cargo build --release -p onlyhlt --target x86_64-unknown-none
 cargo build --release -p rpn --target x86_64-unknown-none
+cargo build --release -p fault --target x86_64-unknown-none
 
 mkdir -p esp
 cp target/x86_64-unknown-none/release/onlyhlt esp/onlyhlt
 cp target/x86_64-unknown-none/release/rpn esp/rpn
-echo "アプリを esp に置きました: onlyhlt と rpn"
+cp target/x86_64-unknown-none/release/fault esp/fault
+echo "アプリを esp に置きました: onlyhlt と rpn と fault"

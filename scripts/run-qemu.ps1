@@ -147,6 +147,7 @@ if (-not (Test-Path -LiteralPath "esp\EFI\BOOT\BOOTX64.EFI") -or -not (Test-Path
 
 $qemuArgs = @(
     "-machine", "q35",
+    "-m", "512M",
     "-drive", "if=pflash,format=raw,readonly=on,file=$ovmfCode",
     "-drive", "if=pflash,format=raw,file=$varsFile",
     "-drive", "format=raw,file=fat:rw:esp",

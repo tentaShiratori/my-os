@@ -110,6 +110,7 @@ fi
 
 qemu_args=(
   -machine q35
+  -m 512M
   -drive "if=pflash,format=raw,readonly=on,file=$ovmf_code"
   -drive "if=pflash,format=raw,file=$vars_file"
   -drive format=raw,file=fat:rw:esp

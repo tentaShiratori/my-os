@@ -1,12 +1,16 @@
-//! カーネル。メモリマップを読み、自分のスタックとページテーブルを用意してからマウスを動かす。
+//! カーネル。ヒープを用意し、ウィンドウを重ねてマウスを動かす。
 
 #![no_std]
 #![no_main]
 
+extern crate alloc;
+
 mod console;
 mod font;
 mod graphics;
+mod heap;
 mod interrupt;
+mod layer;
 mod mainloop;
 mod memory;
 mod memory_map;
@@ -16,12 +20,16 @@ mod pci;
 mod queue;
 mod segment;
 mod stack;
+mod timer;
+mod window;
 mod xhci;
 
 use common::{FrameBufferConfig, MemoryMap, PixelColor};
 use core::panic::PanicInfo;
 use font::write_string;
+use layer::Layer;
 use mouse::{MouseCursor, Vector2D};
+use window::Window;
 
 #[panic_handler]
 fn panic(info: &PanicInfo) -> ! {
@@ -33,6 +41,9 @@ extern "C" {
     static kernel_start: u8;
     static kernel_end: u8;
 }
+
+const CONSOLE_X: i32 = 0;
+const CONSOLE_Y: i32 = 0;
 
 /// カーネルの入口。最初に専用スタックへ切り替える。
 #[no_mangle]
@@ -72,22 +83,39 @@ pub extern "sysv64" fn kernel_main_new_stack(
     }
 
     segment::init();
-    // GDT を入れ替えたので、UEFI の IDT はもう使えない。先に自分の IDT を入れる。
     interrupt::init(segment::KERNEL_CS);
     paging::init_identity();
     memory::init();
     reserve_used_regions(&boot_map);
 
-    graphics::draw_desktop();
-    console::init();
-    print_memory_map();
+    if heap::init().is_err() {
+        write_string(
+            8,
+            8,
+            "failed to init heap",
+            PixelColor::new(255, 80, 80),
+            &font::FONT_UNSCII_16,
+        );
+        loop {}
+    }
+    timer::init();
 
+    console::init();
+    setup_layers();
+
+    // 先に計測してスクロールさせる。そのあとで、残したい表示を書く。
+    measure_draw_and_scroll();
+    print_memory_map();
     pci::scan_all();
     print_pci_list();
 
     let (width, height) = graphics::screen_size();
-    let mut cursor = MouseCursor::new(Vector2D::new(200, 160), graphics::DESKTOP);
-    cursor.draw();
+    let cursor_id = mouse_layer_id();
+    let mut cursor = MouseCursor::new(Vector2D::new(200, 160), cursor_id);
+    layer::with_layers(|layers| {
+        layers.move_to(cursor_id, 200, 160);
+        layers.draw_rect(200, 160, mouse::CURSOR_WIDTH, mouse::CURSOR_HEIGHT);
+    });
 
     match pci::find_xhci() {
         Some(device) => match setup_mouse_with_interrupt(&device) {
@@ -122,8 +150,99 @@ fn setup_mouse_with_interrupt(device: &pci::PciDevice) -> Result<(), &'static st
     Ok(())
 }
 
+static mut MOUSE_LAYER: usize = 0;
+
+fn mouse_layer_id() -> usize {
+    unsafe { MOUSE_LAYER }
+}
+
+fn setup_layers() {
+    let (screen_w, screen_h) = graphics::screen_size();
+    let format = graphics::pixel_format();
+
+    let mut background = Window::new(screen_w, screen_h, format);
+    draw_desktop_on(&mut background);
+
+    let console_w = (console::COLUMNS as u32) * font::FONT_WIDTH;
+    let console_h = (console::ROWS as u32) * font::FONT_HEIGHT;
+    let mut console_window = Window::new(console_w, console_h, format);
+    console_window.fill(PixelColor::new(0, 0, 0));
+
+    let cursor_window = mouse::make_cursor_window();
+
+    layer::init();
+    layer::with_layers(|layers| {
+        layers.add(Layer {
+            window: background,
+            x: 0,
+            y: 0,
+        });
+        let console_id = layers.add(Layer {
+            window: console_window,
+            x: CONSOLE_X,
+            y: CONSOLE_Y,
+        });
+        let mouse_id = layers.add(Layer {
+            window: cursor_window,
+            x: 200,
+            y: 160,
+        });
+        unsafe {
+            MOUSE_LAYER = mouse_id;
+        }
+        console::attach_window(console_id);
+        layers.draw_all();
+    });
+}
+
+fn draw_desktop_on(window: &mut Window) {
+    use common::PixelWriter;
+    let width = window.width();
+    let height = window.height();
+    window.fill(graphics::DESKTOP);
+    let bar_top = height.saturating_sub(graphics::TASKBAR_HEIGHT);
+    window.fill_rect(0, bar_top, width, graphics::TASKBAR_HEIGHT, graphics::TASKBAR);
+    // 枠線
+    window.fill_rect(0, bar_top, width, 1, PixelColor::new(80, 80, 80));
+    window.fill_rect(0, height.saturating_sub(1), width, 1, PixelColor::new(80, 80, 80));
+    window.fill_rect(0, bar_top, 1, graphics::TASKBAR_HEIGHT, PixelColor::new(80, 80, 80));
+    window.fill_rect(
+        width.saturating_sub(1),
+        bar_top,
+        1,
+        graphics::TASKBAR_HEIGHT,
+        PixelColor::new(80, 80, 80),
+    );
+    window.fill_rect(8, bar_top + 8, 80, 24, PixelColor::new(70, 70, 70));
+}
+
+fn measure_draw_and_scroll() {
+    timer::start();
+    layer::with_layers(|layers| layers.draw_all());
+    let draw_ticks = timer::elapsed();
+    printk!("layer draw ticks: {}\n", draw_ticks);
+
+    // 画面がいっぱいになるまで改行し、遅いスクロールを測る。
+    console::set_fast_scroll(false);
+    let mut i = 0;
+    while i < console::ROWS {
+        printk!("\n");
+        i += 1;
+    }
+    timer::start();
+    console::scroll_for_measure();
+    let slow = timer::elapsed();
+
+    console::set_fast_scroll(true);
+    timer::start();
+    console::scroll_for_measure();
+    let fast = timer::elapsed();
+
+    printk!("scroll ticks slow={} fast={}\n", slow, fast);
+    printk!("layer draw ticks: {}\n", draw_ticks);
+}
+
 fn reserve_used_regions(boot_map: &MemoryMap) {
-    // 先頭 1MiB はファームウェアなどが使う。
     memory::reserve(0, 0x10_0000);
 
     let start = core::ptr::addr_of!(kernel_start) as u64;
@@ -168,7 +287,7 @@ fn print_memory_map() {
             );
         }
         i += 1;
-        if i >= 12 {
+        if i >= 8 {
             printk!("...\n");
             break;
         }
@@ -181,6 +300,14 @@ fn print_memory_map() {
         }
         Err(message) => printk!("allocate failed: {}\n", message),
     }
+
+    let (heap_start, heap_end) = heap::heap_range();
+    printk!(
+        "heap: {:#x}..{:#x} ({} MiB)\n",
+        heap_start,
+        heap_end,
+        heap::HEAP_BYTES / (1024 * 1024)
+    );
     printk!("free frames: {}\n", memory::available_frames());
 }
 

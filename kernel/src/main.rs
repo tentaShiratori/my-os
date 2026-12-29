@@ -198,6 +198,7 @@ pub extern "sysv64" fn kernel_main_new_stack(
                 task::send_message(from, mainloop::Message::Done);
             }
             mainloop::Message::Done => {}
+            mainloop::Message::WindowClose { .. } => {}
             // マウスとアプリ用タイマは、窓の持ち主のタスクへ送る。メインでは使わない。
             mainloop::Message::MouseMove { .. }
             | mainloop::Message::MouseButton { .. }

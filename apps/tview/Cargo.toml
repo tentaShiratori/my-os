@@ -1,0 +1,12 @@
+[package]
+name = "tview"
+version = "0.1.0"
+edition = "2021"
+description = "テキストを窓でスクロール表示するアプリ"
+
+[dependencies]
+syscall = { path = "../syscall" }
+
+[[bin]]
+name = "tview"
+path = "src/main.rs"

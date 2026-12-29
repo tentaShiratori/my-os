@@ -1,0 +1,12 @@
+[package]
+name = "gview"
+version = "0.1.0"
+edition = "2021"
+description = "BMP と JPEG を窓に表示するアプリ"
+
+[dependencies]
+syscall = { path = "../syscall" }
+
+[[bin]]
+name = "gview"
+path = "src/main.rs"

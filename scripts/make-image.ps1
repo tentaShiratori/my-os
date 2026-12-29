@@ -41,5 +41,9 @@ Copy-Item -LiteralPath "resource\nihongo.ttf" -Destination "esp\resource\nihongo
 Copy-Item -LiteralPath "resource\IPA_Font_License_Agreement_v1.0.txt" -Destination "esp\resource\IPA_Font_License_Agreement_v1.0.txt" -Force
 Copy-Item -LiteralPath "resource\jpn.txt" -Destination "esp\resource\jpn.txt" -Force
 Copy-Item -LiteralPath "resource\jpn.txt" -Destination "esp\jpn.txt" -Force
+Copy-Item -LiteralPath "resource\notes.txt" -Destination "esp\resource\notes.txt" -Force
+Copy-Item -LiteralPath "resource\fuji.bmp" -Destination "esp\resource\fuji.bmp" -Force
+Copy-Item -LiteralPath "resource\night.bmp" -Destination "esp\resource\night.bmp" -Force
+Copy-Item -LiteralPath "resource\station.jpg" -Destination "esp\resource\station.jpg" -Force
 
 Write-Host "起動ディスクを用意しました: esp\EFI\BOOT\BOOTX64.EFI と esp\kernel.elf"

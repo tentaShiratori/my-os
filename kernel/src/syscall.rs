@@ -344,27 +344,23 @@ fn win_write_string(layer: u64, x: u64, y: u64, color: u64, text: u64) -> (u64, 
     let Ok(s) = core::str::from_utf8(bytes) else {
         return (0, EINVAL);
     };
-    let id = layer as usize;
-    let mut ok = false;
-    crate::interrupt::disable();
-    crate::layer::with_layers(|layers| {
-        if id < layers.len() {
-            layers.layer_mut(id).window.write_string(
-                x as u32,
-                y as u32,
-                s,
-                crate::window::rgb(color as u32),
-                None,
-                &crate::font::FONT_UNSCII_16,
-            );
-            ok = true;
-        }
-    });
-    crate::interrupt::enable();
-    if !ok {
+    let id = layer_index(layer);
+    if !layer_alive(id) {
         return (0, EBADF);
     }
-    crate::mainloop::request_window(crate::mainloop::WindowOp::Draw { layer: id });
+    crate::interrupt::disable();
+    crate::layer::with_layers(|layers| {
+        layers.layer_mut(id).window.write_string(
+            x as u32,
+            y as u32,
+            s,
+            crate::window::rgb(color as u32),
+            None,
+            &crate::font::FONT_UNSCII_16,
+        );
+    });
+    crate::interrupt::enable();
+    maybe_redraw(layer);
     (0, 0)
 }
 
@@ -543,6 +539,21 @@ fn read_event(buf: u64, cap: u64) -> (u64, u64) {
                     write_event(buf, 0, event);
                     return (1, 0);
                 }
+            }
+            crate::mainloop::Message::WindowClose { .. } => {
+                write_event(
+                    buf,
+                    0,
+                    AppEvent {
+                        kind: EVENT_QUIT,
+                        arg0: 0,
+                        arg1: 0,
+                        arg2: 0,
+                        arg3: 0,
+                        arg4: 0,
+                    },
+                );
+                return (1, 0);
             }
             crate::mainloop::Message::MouseMove {
                 x,

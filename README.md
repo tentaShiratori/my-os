@@ -214,3 +214,32 @@ C++ では割り込みハンドラに `__attribute__((interrupt))` を付けま�
 - `docs/uefi-and-r-efi.md` … EDK II とは何か、r-efi を使う判断
 - `mise.toml` … Rust の版と、ビルド・起動の mise タスク
 - `scripts/` … 起動ディスクの用意と、QEMU / ファームウェアの場所探し
+
+## 章ごとの差分
+
+第 1 章から第 9 章まで、各章で何が変わったかを GitHub の比較ページで左右に並べて見られます。リンク先は、その章のコードだけが出るように選んだ範囲です。第 10 章以降はまだ `main` に入っていないので、ここには載せていません。
+
+- 第 1 章: UEFI から起動して画面にメッセージを出す — [差分](https://github.com/tentaShiratori/my-os/compare/685bb2ece122b5df7f836818f22d9b4a04e46bd6...25f795ec1025361da3f2df3a8011768fb3591bbe?diff=split)（[PR #1](https://github.com/tentaShiratori/my-os/pull/1)）
+- 第 2 章: メモリマップを取得してファイルへ保存する — [差分](https://github.com/tentaShiratori/my-os/compare/0facdb33445c7be540b0442f915e6d6a766fceea...088023553dc0ece72d3ae75d2b6b5c4a4ad70ab5?diff=split)（[PR #2](https://github.com/tentaShiratori/my-os/pull/2)）
+- 第 3 章: ブートローダがカーネルを読み込み、フレームバッファへ描く — [差分](https://github.com/tentaShiratori/my-os/compare/a6aad4d8b0c93ce149b81f466d8faa5bd0fab4d7...0f0dcf81cd4686f6f43a2546c98872d54189c911?diff=split)（[PR #3](https://github.com/tentaShiratori/my-os/pull/3)）
+- 第 4 章: ピクセル形式に応じた描画と、メモリマップを渡すローダ — [差分](https://github.com/tentaShiratori/my-os/compare/9a339d3ef57570f1e0e75dc667d92106f0d42e95...a33f52c309ea457579c84b8643c6d8c16dc4fd43?diff=split)（[PR #7](https://github.com/tentaShiratori/my-os/pull/7)）
+- 第 5 章: 8×16 フォントの文字表示と 25×80 のコンソール — [差分](https://github.com/tentaShiratori/my-os/compare/8ba5d922cf14674a8ab7591be4b6a9e5494f9426...5138949791c7305c2443e4daa8f1781be9cf35f4?diff=split)（[PR #8](https://github.com/tentaShiratori/my-os/pull/8)）
+- 第 6 章: PCI の探索と USB マウス入力 — [差分](https://github.com/tentaShiratori/my-os/compare/0cb74e8be072fbc6f49a7d9a1ad1be4f55e5275d...031ac5f5168d489c223f4397f16a94c15910de2e?diff=split)（[PR #10](https://github.com/tentaShiratori/my-os/pull/10)）
+- 第 7 章: 割り込みと FIFO でマウスを受け取る — [差分](https://github.com/tentaShiratori/my-os/compare/919ebce00e5b4d890e8b2e6a0182bda388d21e9e...5155e9d268ca890ae38fb4502ddefce9e1d257dc?diff=split)（[PR #18](https://github.com/tentaShiratori/my-os/pull/18)）
+- 第 8 章: メモリマップ、専用スタック、GDT、ページング、物理メモリ管理 — [差分](https://github.com/tentaShiratori/my-os/compare/5155e9d268ca890ae38fb4502ddefce9e1d257dc...6b1c68b3bcf25eff7ff439664c0f59f7416562b2?diff=split)（[PR #19](https://github.com/tentaShiratori/my-os/pull/19)）
+- 第 9 章: ヒープ、ウィンドウの重ね合わせ、描画時間の計測 — [差分](https://github.com/tentaShiratori/my-os/compare/6b1c68b3bcf25eff7ff439664c0f59f7416562b2...3446644b084ce2699cc84dc8560f827ed15f5773?diff=split)（[PR #20](https://github.com/tentaShiratori/my-os/pull/20)）
+
+手元で見るときは、上のリンクと同じ 2 つのコミットを指定します。`A` が比較元、`B` が比較先です。
+
+```text
+git diff A B
+git diff A B --stat
+git difftool -d A B
+```
+
+`git diff A B` は変更の中身、`git diff A B --stat` は変わったファイルの一覧です。Cursor で横並びに見るときは `git difftool -d A B` を使います。先に次を一度実行しておくと、Cursor が差分ツールになります。
+
+```text
+git config --global diff.tool vscode
+git config --global difftool.vscode.cmd 'cursor --wait --diff "$LOCAL" "$REMOTE"'
+```

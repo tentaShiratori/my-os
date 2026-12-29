@@ -27,10 +27,34 @@ pub fn fill_rect(x: u32, y: u32, width: u32, height: u32, color: PixelColor) {
     with_writer(|writer| writer.fill_rect(x, y, width, height, color));
 }
 
+/// 矩形の枠線を描く。
+pub fn draw_rect(x: u32, y: u32, width: u32, height: u32, color: PixelColor) {
+    if width == 0 || height == 0 {
+        return;
+    }
+    fill_rect(x, y, width, 1, color);
+    fill_rect(x, y + height - 1, width, 1, color);
+    fill_rect(x, y, 1, height, color);
+    fill_rect(x + width - 1, y, 1, height, color);
+}
+
 pub fn screen_size() -> (u32, u32) {
     let mut size = (0, 0);
     with_writer(|writer| {
         size = (writer.width(), writer.height());
     });
     size
+}
+
+pub const DESKTOP: PixelColor = PixelColor::new(0, 80, 140);
+pub const TASKBAR: PixelColor = PixelColor::new(40, 40, 40);
+pub const TASKBAR_HEIGHT: u32 = 40;
+
+pub fn draw_desktop() {
+    let (width, height) = screen_size();
+    fill_rect(0, 0, width, height, DESKTOP);
+    let bar_top = height.saturating_sub(TASKBAR_HEIGHT);
+    fill_rect(0, bar_top, width, TASKBAR_HEIGHT, TASKBAR);
+    draw_rect(0, bar_top, width, TASKBAR_HEIGHT, PixelColor::new(80, 80, 80));
+    fill_rect(8, bar_top + 8, 80, 24, PixelColor::new(70, 70, 70));
 }

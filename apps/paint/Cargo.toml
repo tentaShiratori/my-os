@@ -1,0 +1,12 @@
+[package]
+name = "paint"
+version = "0.1.0"
+edition = "2021"
+description = "マウスで線を描くアプリ"
+
+[dependencies]
+syscall = { path = "../syscall" }
+
+[[bin]]
+name = "paint"
+path = "src/main.rs"

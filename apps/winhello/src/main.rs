@@ -16,12 +16,7 @@ pub extern "sysv64" fn _start(_argc: i32, _argv: *const *const u8) -> ! {
     let _ = syscall::win_write_string(layer, 24, 40, 0x00ff00, "hello world!");
     let _ = syscall::win_write_string(layer, 40, 56, 0x0000ff, "hello world!");
 
-    let mut events = [AppEvent {
-        kind: 0,
-        arg0: 0,
-        arg1: 0,
-        arg2: 0,
-    }; 1];
+    let mut events = [AppEvent::empty(); 1];
     loop {
         if let Ok(count) = syscall::read_event(&mut events) {
             if count > 0 && events[0].kind == syscall::EVENT_QUIT {

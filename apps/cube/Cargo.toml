@@ -1,0 +1,13 @@
+[package]
+name = "cube"
+version = "0.1.0"
+edition = "2021"
+description = "回る立方体を描くアプリ"
+
+[dependencies]
+syscall = { path = "../syscall" }
+libm = "0.2"
+
+[[bin]]
+name = "cube"
+path = "src/main.rs"

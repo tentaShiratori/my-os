@@ -1,0 +1,12 @@
+[package]
+name = "timer"
+version = "0.1.0"
+edition = "2021"
+description = "指定したミリ秒だけ待つアプリ"
+
+[dependencies]
+syscall = { path = "../syscall" }
+
+[[bin]]
+name = "timer"
+path = "src/main.rs"

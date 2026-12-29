@@ -32,11 +32,27 @@ pub enum Message {
     Mouse { dx: i8, dy: i8, buttons: u8 },
     /// 論理タイマの期限が来た。`value` は登録したときに決めた番号。
     Timer { value: i64 },
-    /// 新しく押されたキー。`ascii` は文字か後退キー。矢印は `keycode` だけが入る。
+    /// キーの押下または離上。`ascii` は文字か後退キー。矢印は `keycode` だけが入る。
     Key {
         ascii: u8,
         keycode: u8,
         modifier: u8,
+        press: bool,
+    },
+    /// アプリの窓から見たマウス移動。
+    MouseMove {
+        x: i32,
+        y: i32,
+        dx: i32,
+        dy: i32,
+        buttons: u8,
+    },
+    /// アプリの窓から見たマウスボタン。`press` は押下なら 1、離上なら 0。
+    MouseButton {
+        x: i32,
+        y: i32,
+        press: u8,
+        button: u8,
     },
     /// ほかのタスクからの、窓の操作依頼。
     WindowOp { from: u64, op: WindowOp },
@@ -66,33 +82,47 @@ pub fn on_xhci_interrupt() {
                 task::send_message(task::MAIN_TASK, Message::Mouse { dx, dy, buttons });
             }
             xhci::HidEvent::Keyboard { prev, now } => {
-                let mut keys = [0u8; 6];
-                let count = crate::keyboard::newly_pressed(&prev, &now, &mut keys);
-                let mut i = 0;
-                while i < count {
-                    let ascii = crate::keyboard::to_ascii(keys[i], now[0]);
-                    // 矢印は文字にならないので、キーコードも一緒に送る。
-                    if ascii != 0 || keys[i] == 0x51 || keys[i] == 0x52 || keys[i] == 20 {
-                        task::send_message(
-                            task::MAIN_TASK,
-                            Message::Key {
-                                ascii,
-                                keycode: keys[i],
-                                modifier: now[0],
-                            },
-                        );
-                    }
-                    i += 1;
-                }
+                send_key_changes(&prev, &now, true);
+                send_key_changes(&prev, &now, false);
             }
         }
     }
     core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
 }
 
+/// 押されたキーと離されたキーを、メインへ送る。
+fn send_key_changes(prev: &[u8; 8], now: &[u8; 8], press: bool) {
+    let mut keys = [0u8; 6];
+    let count = if press {
+        crate::keyboard::newly_pressed(prev, now, &mut keys)
+    } else {
+        crate::keyboard::newly_released(prev, now, &mut keys)
+    };
+    let modifier = if press { now[0] } else { prev[0] };
+    let mut i = 0;
+    while i < count {
+        let ascii = crate::keyboard::to_ascii(keys[i], modifier);
+        task::send_message(
+            task::MAIN_TASK,
+            Message::Key {
+                ascii,
+                keycode: keys[i],
+                modifier,
+                press,
+            },
+        );
+        i += 1;
+    }
+}
+
 /// 論理タイマの期限が来たときに、割り込みハンドラから呼ばれる。
 pub fn on_timer(value: i64) {
-    task::send_message(task::MAIN_TASK, Message::Timer { value });
+    on_timer_for(task::MAIN_TASK, value);
+}
+
+/// 期限が来たタイマを、指定したタスクへ送る。
+pub fn on_timer_for(task_id: u64, value: i64) {
+    task::send_message(task_id, Message::Timer { value });
     core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
 }
 
@@ -104,8 +134,11 @@ pub fn wait_for_message() -> Message {
 /// 返事を待つあいだに届いた点滅。ターミナルのタスクだけが使う。
 static mut PENDING_BLINK: bool = false;
 /// 返事を待つあいだに届いたキー。落とさないように覚えておく。
-static mut PENDING_KEYS: [(u8, u8, u8); 16] = [(0, 0, 0); 16];
+static mut PENDING_KEYS: [(u8, u8, u8, bool); 16] = [(0, 0, 0, false); 16];
 static mut PENDING_KEY_LEN: usize = 0;
+/// 窓の操作を待つあいだに届いた、アプリ向けのマウスとタイマ。
+static mut PENDING_APP: [Message; 16] = [Message::zero(); 16];
+static mut PENDING_APP_LEN: usize = 0;
 
 pub fn take_pending_blink() -> bool {
     unsafe {
@@ -115,7 +148,7 @@ pub fn take_pending_blink() -> bool {
     }
 }
 
-pub fn take_pending_key() -> Option<(u8, u8, u8)> {
+pub fn take_pending_key() -> Option<(u8, u8, u8, bool)> {
     unsafe {
         if PENDING_KEY_LEN == 0 {
             return None;
@@ -131,10 +164,36 @@ pub fn take_pending_key() -> Option<(u8, u8, u8)> {
     }
 }
 
-fn push_pending_key(ascii: u8, keycode: u8, modifier: u8) {
+/// アプリが、待ちのあいだに届いたマウスやタイマを取り出す。
+pub fn take_pending_app() -> Option<Message> {
+    unsafe {
+        if PENDING_APP_LEN == 0 {
+            return None;
+        }
+        let message = PENDING_APP[0];
+        let mut i = 1;
+        while i < PENDING_APP_LEN {
+            PENDING_APP[i - 1] = PENDING_APP[i];
+            i += 1;
+        }
+        PENDING_APP_LEN -= 1;
+        Some(message)
+    }
+}
+
+fn push_pending_app(message: Message) {
+    unsafe {
+        if PENDING_APP_LEN < 16 {
+            PENDING_APP[PENDING_APP_LEN] = message;
+            PENDING_APP_LEN += 1;
+        }
+    }
+}
+
+fn push_pending_key(ascii: u8, keycode: u8, modifier: u8, press: bool) {
     unsafe {
         if PENDING_KEY_LEN < 16 {
-            PENDING_KEYS[PENDING_KEY_LEN] = (ascii, keycode, modifier);
+            PENDING_KEYS[PENDING_KEY_LEN] = (ascii, keycode, modifier, press);
             PENDING_KEY_LEN += 1;
         }
     }
@@ -154,7 +213,15 @@ pub fn request_window(op: WindowOp) {
                 ascii,
                 keycode,
                 modifier,
-            } => push_pending_key(ascii, keycode, modifier),
+                press,
+            } => push_pending_key(ascii, keycode, modifier, press),
+            // ターミナルの待ちでは、マウスは使わないので捨てる。
+            message @ (Message::MouseMove { .. } | Message::MouseButton { .. })
+                if task::current_id() != crate::terminal::task_id() =>
+            {
+                push_pending_app(message);
+            }
+            message @ Message::Timer { value } if value < 0 => push_pending_app(message),
             _ => {}
         }
     }

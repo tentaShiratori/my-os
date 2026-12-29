@@ -84,6 +84,8 @@ pub struct MouseCursor {
     layer_id: usize,
     /// 左ボタンを押しているあいだ、つかんでいるレイヤ。
     grabbed: Option<usize>,
+    /// 前回の左ボタン。押した瞬間だけ、つかむ判定をする。
+    prev_left: bool,
 }
 
 impl MouseCursor {
@@ -92,7 +94,13 @@ impl MouseCursor {
             pos,
             layer_id,
             grabbed: None,
+            prev_left: false,
         }
+    }
+
+    /// いま窓をつかんで動かしているか。
+    pub fn dragging(&self) -> bool {
+        self.grabbed.is_some()
     }
 
     /// 移動とボタンの状態を受け取る。左ボタンはビット0。
@@ -109,24 +117,28 @@ impl MouseCursor {
         layer::with_layers(|layers| {
             layers.move_to(self.layer_id, self.pos.x, self.pos.y);
 
-            if left {
-                if self.grabbed.is_none() {
-                    // 押した瞬間に、カーソルの下のいちばん手前を探す。
-                    if let Some(id) = layers.find_top_at(self.pos.x, self.pos.y, self.layer_id) {
-                        layers.activate_clicked(id, self.layer_id);
-                        if layers.layer(id).draggable {
-                            self.grabbed = Some(id);
-                        }
-                    } else {
-                        layers.deactivate_all();
+            if left && !self.prev_left {
+                // 押した瞬間に、カーソルの下のいちばん手前を探す。
+                if let Some(id) = layers.find_top_at(self.pos.x, self.pos.y, self.layer_id) {
+                    layers.activate_clicked(id, self.layer_id);
+                    // タイトルバーの上で押したときだけ、窓をつかむ。
+                    let layer = layers.layer(id);
+                    let local_y = self.pos.y - layer.y;
+                    if layer.draggable && local_y >= 0 && local_y < 24 {
+                        self.grabbed = Some(id);
                     }
+                } else {
+                    layers.deactivate_all();
                 }
+            }
+            if left {
                 if let Some(id) = self.grabbed {
                     layers.move_by(id, moved_x, moved_y);
                 }
             } else {
                 self.grabbed = None;
             }
+            self.prev_left = left;
         });
     }
 }

@@ -118,6 +118,9 @@ pub extern "sysv64" fn kernel_main_new_stack(
 
     let mut text = TextBox::new();
     let mut cursor_on = true;
+    let mut prev_buttons = 0u8;
+    let mut prev_mouse_x = cursor.pos.x;
+    let mut prev_mouse_y = cursor.pos.y;
     draw_text_box(&text, cursor_on);
 
     loop {
@@ -125,6 +128,20 @@ pub extern "sysv64" fn kernel_main_new_stack(
         match message {
             mainloop::Message::Mouse { dx, dy, buttons } => {
                 cursor.on_report(dx as i32, dy as i32, buttons, width as i32, height as i32);
+                // つかんで動かしているあいだは、アプリへマウスを送らない。
+                if !cursor.dragging() {
+                    send_mouse_to_app(
+                        cursor.pos.x,
+                        cursor.pos.y,
+                        prev_mouse_x,
+                        prev_mouse_y,
+                        prev_buttons,
+                        buttons,
+                    );
+                }
+                prev_buttons = buttons;
+                prev_mouse_x = cursor.pos.x;
+                prev_mouse_y = cursor.pos.y;
             }
             mainloop::Message::Timer { value } => {
                 if value == BLINK_TIMER {
@@ -144,12 +161,15 @@ pub extern "sysv64" fn kernel_main_new_stack(
                 ascii,
                 keycode,
                 modifier,
+                press,
             } => {
                 let active = active_layer();
                 if active == Some(text_window_id()) {
-                    text.input(ascii);
-                    cursor_on = true;
-                    draw_text_box(&text, cursor_on);
+                    if press {
+                        text.input(ascii);
+                        cursor_on = true;
+                        draw_text_box(&text, cursor_on);
+                    }
                 } else if let Some(layer) = active {
                     // アクティブな窓にタスクが結びついていれば、そこへキーを送る。
                     let dest = terminal::task_for_layer(layer);
@@ -160,12 +180,13 @@ pub extern "sysv64" fn kernel_main_new_stack(
                                 ascii,
                                 keycode,
                                 modifier,
+                                press,
                             },
                         );
-                    } else if ascii != 0 {
+                    } else if press && ascii != 0 {
                         printk!("key {}\n", ascii as char);
                     }
-                } else if ascii != 0 {
+                } else if press && ascii != 0 {
                     printk!("key {}\n", ascii as char);
                 }
             }
@@ -174,6 +195,8 @@ pub extern "sysv64" fn kernel_main_new_stack(
                 task::send_message(from, mainloop::Message::Done);
             }
             mainloop::Message::Done => {}
+            // マウスとアプリ用タイマは、窓の持ち主のタスクへ送る。メインでは使わない。
+            mainloop::Message::MouseMove { .. } | mainloop::Message::MouseButton { .. } => {}
         }
     }
 }
@@ -389,6 +412,65 @@ fn main_window_id() -> usize {
 
 fn text_window_id() -> usize {
     unsafe { TEXT_WINDOW }
+}
+
+/// アクティブなアプリへ、窓の左上から見たマウスの出来事を送る。
+fn send_mouse_to_app(
+    x: i32,
+    y: i32,
+    prev_x: i32,
+    prev_y: i32,
+    prev_buttons: u8,
+    buttons: u8,
+) {
+    let Some(layer) = active_layer() else {
+        return;
+    };
+    let dest = terminal::task_for_layer(layer);
+    if dest == 0 {
+        return;
+    }
+    let mut origin_x = 0;
+    let mut origin_y = 0;
+    layer::with_layers(|layers| {
+        if layer < layers.len() {
+            origin_x = layers.layer(layer).x;
+            origin_y = layers.layer(layer).y;
+        }
+    });
+    let local_x = x - origin_x;
+    let local_y = y - origin_y;
+    let dx = x - prev_x;
+    let dy = y - prev_y;
+    if dx != 0 || dy != 0 {
+        task::send_message(
+            dest,
+            mainloop::Message::MouseMove {
+                x: local_x,
+                y: local_y,
+                dx,
+                dy,
+                buttons,
+            },
+        );
+    }
+    let changed = prev_buttons ^ buttons;
+    let mut bit = 0u8;
+    while bit < 3 {
+        let mask = 1u8 << bit;
+        if changed & mask != 0 {
+            task::send_message(
+                dest,
+                mainloop::Message::MouseButton {
+                    x: local_x,
+                    y: local_y,
+                    press: if buttons & mask != 0 { 1 } else { 0 },
+                    button: bit,
+                },
+            );
+        }
+        bit += 1;
+    }
 }
 
 fn active_layer() -> Option<usize> {

@@ -279,9 +279,20 @@ fn execute_line(line: &[u8; LINE_MAX], len: usize) {
         lspci();
         return;
     }
+    if cmd == b"ls" {
+        ls();
+        return;
+    }
     print_str("no such command: ");
     print_bytes(cmd);
     newline();
+}
+
+fn ls() {
+    crate::fat::for_each_root_name(|name| {
+        print_str(name);
+        newline();
+    });
 }
 
 fn lspci() {

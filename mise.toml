@@ -14,13 +14,19 @@ run = [
 ]
 
 [tasks.image]
-description = "ビルドして、起動用の esp フォルダを用意する"
+description = "ビルドして、起動用の esp フォルダと FAT32 の disk.img を用意する"
 depends = ["build"]
-run = "./scripts/make-image.sh"
-run_windows = "pwsh -NoProfile -ExecutionPolicy Bypass -File ./scripts/make-image.ps1"
+run = [
+  "./scripts/make-image.sh",
+  "./scripts/make-disk.sh",
+]
+run_windows = [
+  "pwsh -NoProfile -ExecutionPolicy Bypass -File ./scripts/make-image.ps1",
+  "pwsh -NoProfile -ExecutionPolicy Bypass -File ./scripts/make-disk.ps1",
+]
 
 [tasks.run]
-description = "esp を用意して QEMU で起動する"
+description = "disk.img を用意して QEMU で起動する"
 depends = ["image"]
 run = "./scripts/run-qemu.sh"
 run_windows = "pwsh -NoProfile -ExecutionPolicy Bypass -File ./scripts/run-qemu.ps1"

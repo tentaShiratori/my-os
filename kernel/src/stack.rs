@@ -1,6 +1,6 @@
 //! カーネル専用のスタック。UEFI が用意したスタックから切り替える。
 
-use common::{FrameBufferConfig, MemoryMap};
+use common::{FrameBufferConfig, MemoryMap, VolumeImage};
 use core::arch::naked_asm;
 
 const STACK_SIZE: usize = 1024 * 1024;
@@ -25,6 +25,7 @@ pub extern "sysv64" fn switch_and_run(
     _config: *const FrameBufferConfig,
     _memory_map: *const MemoryMap,
     _rsdp: *const u8,
+    _volume: *const VolumeImage,
 ) -> ! {
     naked_asm!(
         "lea rax, [{stack} + {size}]",

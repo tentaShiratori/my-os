@@ -141,8 +141,13 @@ if ($varsTemplate) {
     & $qemuImg create -f raw $varsFile 540672 | Out-Null
 }
 
-if (-not (Test-Path -LiteralPath "esp\EFI\BOOT\BOOTX64.EFI") -or -not (Test-Path -LiteralPath "esp\kernel.elf")) {
-    Write-Error "esp フォルダが足りません。先に mise run image を実行してください。"
+$bootDrive = $null
+if (Test-Path -LiteralPath "disk.img") {
+    $bootDrive = "format=raw,file=disk.img"
+} elseif ((Test-Path -LiteralPath "esp\EFI\BOOT\BOOTX64.EFI") -and (Test-Path -LiteralPath "esp\kernel.elf")) {
+    $bootDrive = "format=raw,file=fat:rw:esp"
+} else {
+    Write-Error "起動ディスクがありません。先に mise run image を実行してください。"
 }
 
 $qemuArgs = @(
@@ -150,7 +155,7 @@ $qemuArgs = @(
     "-m", "512M",
     "-drive", "if=pflash,format=raw,readonly=on,file=$ovmfCode",
     "-drive", "if=pflash,format=raw,file=$varsFile",
-    "-drive", "format=raw,file=fat:rw:esp",
+    "-drive", $bootDrive,
     "-device", "qemu-xhci,id=xhci",
     "-device", "usb-mouse,bus=xhci.0",
     "-device", "usb-kbd,bus=xhci.0",

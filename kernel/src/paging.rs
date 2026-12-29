@@ -126,3 +126,82 @@ pub fn table_range() -> (u64, u64) {
     let end = addr_of!(PAGE_DIRS) as u64 + core::mem::size_of::<[PageTable; PAGE_DIR_COUNT]>() as u64;
     (start, end)
 }
+
+/// アプリ用に確保したフレーム。終わったらまとめて返す。
+static mut APP_FRAMES: [u64; 256] = [0; 256];
+static mut APP_FRAME_COUNT: usize = 0;
+
+/// 仮想アドレス `virt` から `bytes` バイト分を、4KiB ページで用意する。
+/// 先に対応を作らないと、高い番地へ書いた時点でページフォルトになる。
+pub fn map_app_range(virt: u64, bytes: u64) -> Result<(), &'static str> {
+    if bytes == 0 {
+        return Ok(());
+    }
+    let start = virt & !0xfff;
+    let end = (virt + bytes + 0xfff) & !0xfff;
+    let mut page = start;
+    while page < end {
+        map_app_page(page)?;
+        page += 4096;
+    }
+    Ok(())
+}
+
+fn map_app_page(virt: u64) -> Result<(), &'static str> {
+    let pml4 = current_cr3() & !0xfff;
+    let i4 = ((virt >> 39) & 0x1ff) as usize;
+    let i3 = ((virt >> 30) & 0x1ff) as usize;
+    let i2 = ((virt >> 21) & 0x1ff) as usize;
+    let i1 = ((virt >> 12) & 0x1ff) as usize;
+    unsafe {
+        let pdpt = next_table(pml4, i4)?;
+        let pd = next_table(pdpt, i3)?;
+        let pt = next_table(pd, i2)?;
+        let entry = (pt as *mut u64).add(i1);
+        // 隣のセグメントが同じページを使うことがある。二度は確保しない。
+        if *entry & 1 != 0 {
+            return Ok(());
+        }
+        let frame = crate::memory::allocate(1)?;
+        core::ptr::write_bytes(frame as *mut u8, 0, 4096);
+        if APP_FRAME_COUNT < 256 {
+            APP_FRAMES[APP_FRAME_COUNT] = frame;
+            APP_FRAME_COUNT += 1;
+        }
+        *entry = frame | 0x003;
+    }
+    Ok(())
+}
+
+/// 表が無ければ新しく作り、その番地を返す。
+unsafe fn next_table(table: u64, index: usize) -> Result<u64, &'static str> {
+    let entry = (table as *mut u64).add(index);
+    if *entry & 1 != 0 {
+        return Ok(*entry & !0xfff);
+    }
+    let frame = crate::memory::allocate(1)?;
+    core::ptr::write_bytes(frame as *mut u8, 0, 4096);
+        if APP_FRAME_COUNT < 256 {
+        APP_FRAMES[APP_FRAME_COUNT] = frame;
+        APP_FRAME_COUNT += 1;
+    }
+    *entry = frame | 0x003;
+    Ok(frame)
+}
+
+/// アプリが使ったページと表を外し、フレームを返す。
+pub fn unmap_app() {
+    let pml4 = current_cr3() & !0xfff;
+    unsafe {
+        // アプリは PML4 の 256 番だけを使う前提。
+        let entry = (pml4 as *mut u64).add(256);
+        *entry = 0;
+        let mut i = 0;
+        while i < APP_FRAME_COUNT {
+            crate::memory::free(APP_FRAMES[i], 1);
+            i += 1;
+        }
+        APP_FRAME_COUNT = 0;
+        core::arch::asm!("mov cr3, {}", in(reg) pml4, options(nostack, preserves_flags));
+    }
+}

@@ -5,7 +5,7 @@ $root = Split-Path -Parent $PSScriptRoot
 Set-Location $root
 
 # ルートの設定はカーネル用なので、アプリでは打ち消す。
-$env:RUSTFLAGS = "-C relocation-model=static -C link-arg=-Tapps/linker.ld"
+$env:RUSTFLAGS = "-C relocation-model=static -C code-model=large -C link-arg=-Tapps/linker.ld"
 
 cargo build --release -p onlyhlt --target x86_64-unknown-none
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

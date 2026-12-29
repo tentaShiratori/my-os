@@ -1,15 +1,16 @@
-//! ディスク上のアプリを読み、実行する。
+//! ディスク上のアプリを、高い仮想アドレスへ置いて実行する。
 //!
-//! 先頭4バイトが ELF なら、セグメントをバッファへ写して入口を呼ぶ。
-//! そうでなければ、読んだ先頭をそのまま呼ぶ。
-//! 第18章では、リンク時の番地に読み込み先の先頭を足して呼ぶ。
+//! アプリは `0xffff800000000000` にリンクしてある。
+//! 低い番地のヒープへそのまま置くと、ファイルに書かれた番地と実行時の番地がずれる。
+//! ページングで、リンク時と同じ番地から見えるようにする。
 
 use crate::fat;
 use crate::interrupt;
-use alloc::vec;
+use crate::paging;
 use alloc::vec::Vec;
 
 const PT_LOAD: u32 = 1;
+const APP_BASE: u64 = 0xffff_8000_0000_0000;
 
 /// ファイルを探して実行する。見つかれば戻り値、無ければ `None`。
 pub fn run(name: &str, args: &[&str]) -> Option<i32> {
@@ -24,72 +25,83 @@ pub fn run(name: &str, args: &[&str]) -> Option<i32> {
 }
 
 fn run_raw(file: &[u8], args: &[&str]) -> i32 {
-    let mut image = file.to_vec();
-    let entry = image.as_mut_ptr();
+    if paging::map_app_range(APP_BASE, file.len() as u64).is_err() {
+        return -1;
+    }
+    unsafe {
+        core::ptr::copy_nonoverlapping(file.as_ptr(), APP_BASE as *mut u8, file.len());
+    }
     let (argc, argv, _keep) = make_args(args);
     let start: extern "sysv64" fn(i32, *const *const u8) -> i32 =
-        unsafe { core::mem::transmute(entry) };
-    start(argc, argv)
+        unsafe { core::mem::transmute(APP_BASE) };
+    let ret = start(argc, argv);
+    paging::unmap_app();
+    ret
 }
 
 fn run_elf(file: &[u8], args: &[&str]) -> i32 {
     if file.len() < 64 {
         return -1;
     }
+    // ET_EXEC で、最初の LOAD が高い番地にあること。
+    if read_u16(file, 16) != 2 {
+        return -1;
+    }
     let entry = read_u64(file, 24);
+    if entry < APP_BASE {
+        return -1;
+    }
     let phoff = read_u64(file, 32) as usize;
     let phentsize = read_u16(file, 54) as usize;
     let phnum = read_u16(file, 56) as usize;
 
-    let mut min_addr = u64::MAX;
-    let mut max_addr = 0u64;
     let mut i = 0;
     while i < phnum {
         let ph = phoff + i * phentsize;
         if ph + 56 > file.len() {
+            paging::unmap_app();
             return -1;
         }
         if read_u32(file, ph) == PT_LOAD {
             let vaddr = read_u64(file, ph + 16);
             let memsz = read_u64(file, ph + 40);
-            if vaddr < min_addr {
-                min_addr = vaddr;
+            if vaddr < APP_BASE {
+                paging::unmap_app();
+                return -1;
             }
-            if vaddr + memsz > max_addr {
-                max_addr = vaddr + memsz;
+            // 写す前に、その番地が見えるようにする。
+            if paging::map_app_range(vaddr, memsz).is_err() {
+                paging::unmap_app();
+                return -1;
             }
-        }
-        i += 1;
-    }
-    if min_addr == u64::MAX || max_addr <= min_addr {
-        return -1;
-    }
-
-    let size = (max_addr - min_addr) as usize;
-    let mut image = vec![0u8; size];
-    let base = image.as_mut_ptr() as u64;
-
-    let mut i = 0;
-    while i < phnum {
-        let ph = phoff + i * phentsize;
-        if read_u32(file, ph) == PT_LOAD {
             let offset = read_u64(file, ph + 8) as usize;
-            let vaddr = read_u64(file, ph + 16);
             let filesz = read_u64(file, ph + 32) as usize;
-            let dest = (vaddr - min_addr) as usize;
-            if offset + filesz <= file.len() && dest + filesz <= image.len() {
-                image[dest..dest + filesz].copy_from_slice(&file[offset..offset + filesz]);
+            if offset + filesz <= file.len() {
+                unsafe {
+                    core::ptr::copy_nonoverlapping(
+                        file.as_ptr().add(offset),
+                        vaddr as *mut u8,
+                        filesz,
+                    );
+                    if memsz as usize > filesz {
+                        core::ptr::write_bytes(
+                            (vaddr as *mut u8).add(filesz),
+                            0,
+                            memsz as usize - filesz,
+                        );
+                    }
+                }
             }
         }
         i += 1;
     }
 
     let (argc, argv, _keep) = make_args(args);
-    // 入口も、読み込んだ先頭からの差で呼ぶ。
-    let start_addr = base + (entry - min_addr);
     let start: extern "sysv64" fn(i32, *const *const u8) -> i32 =
-        unsafe { core::mem::transmute(start_addr) };
-    start(argc, argv)
+        unsafe { core::mem::transmute(entry) };
+    let ret = start(argc, argv);
+    paging::unmap_app();
+    ret
 }
 
 /// 引数の文字列と、そのポインタの並びを作る。

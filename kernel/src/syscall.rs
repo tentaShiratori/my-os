@@ -10,7 +10,7 @@
 //!
 //! | アプリ | 下位 | 名前 | 引数 |
 //! | 0x80000000 | 0x00 | LogString | レベル, 文字列 |
-//! | 0x80000001 | 0x01 | PutString | fd, 文字列, 長さ |
+//! | 0x80000001 | 0x01 | PutString | fd, 文字列, 長さ。fd 1/2 は端末、それ以外はファイル |
 //! | 0x80000002 | 0x02 | Exit | 終了コード |
 //! | 0x80000003 | 0x03 | OpenWindow | 幅, 高さ, x, y, タイトル |
 //! | 0x80000004 | 0x04 | WinWriteString | レイヤ, x, y, 色, 文字列 |
@@ -21,8 +21,8 @@
 //! | 0x80000009 | 0x09 | CloseWindow | レイヤ |
 //! | 0x8000000a | 0x0a | ReadEvent | イベントの並び, 最大件数 |
 //! | 0x8000000b | 0x0b | CreateTimer | モード, 通知値, ミリ秒 |
-//! | 0x8000000c | 0x0c | OpenFile | パス, フラグ |
-//! | 0x8000000d | 0x0d | ReadFile | fd, バッファ, 長さ |
+//! | 0x8000000c | 0x0c | OpenFile | パス, フラグ。`@stdin` は fd 0。`O_CREAT` は 0x200 |
+//! | 0x8000000d | 0x0d | ReadFile | fd, バッファ, 長さ。fd 0 はキーを待ち、Ctrl-D で 0 |
 //!
 //! 戻り値は RAX に値、RDX にエラー番号。エラー 0 が成功。
 
@@ -87,6 +87,16 @@ const E2BIG: u64 = 7;
 const EBADF: u64 = 9;
 const EFAULT: u64 = 14;
 const EINVAL: u64 = 22;
+const EISDIR: u64 = 21;
+const ENOSPC: u64 = 28;
+/// 書き込みで開く。newlib の `O_WRONLY`。
+const O_WRONLY: u64 = 1;
+/// 読み書きで開く。newlib の `O_RDWR`。
+const O_RDWR: u64 = 2;
+/// 無ければ作る。newlib の `O_CREAT`。
+const O_CREAT: u64 = 0x200;
+/// D のキーコード。Ctrl と一緒なら入力の終わり。
+const KEY_D: u8 = 7;
 
 /// ハンドラが RDX へ載せるエラー番号。
 static mut SYSCALL_ERROR: u64 = 0;
@@ -242,20 +252,34 @@ fn log_string(level: u64, text: u64) -> u64 {
     0
 }
 
-/// fd が 1 なら、いまのターミナルへ書く。
+/// fd へ書く。1 と 2 は端末、開いたファイルなら FAT へ書く。
 fn put_string(fd: u64, text: u64, len: u64) -> (u64, u64) {
     if len > 1024 {
         return (0, E2BIG);
-    }
-    if fd != 1 {
-        return (0, EBADF);
     }
     if text < APP_BASE {
         return (0, EFAULT);
     }
     let bytes = unsafe { core::slice::from_raw_parts(text as *const u8, len as usize) };
-    crate::terminal::write_app(bytes);
-    (len, 0)
+    match crate::task::desc_of(fd) {
+        Some(crate::task::FileDesc::Terminal) => {
+            crate::terminal::write_app(bytes);
+            (len, 0)
+        }
+        Some(crate::task::FileDesc::File {
+            entry_offset,
+            offset,
+            writable,
+        }) => {
+            if !writable {
+                return (0, EBADF);
+            }
+            let wrote = crate::fat::write_at(entry_offset, offset, bytes);
+            crate::task::advance_fd(fd, wrote as u32);
+            (wrote as u64, 0)
+        }
+        _ => (0, EBADF),
+    }
 }
 
 /// OS のスタックと終了コードを返し、入口が CallApp の次へ戻る。
@@ -589,53 +613,150 @@ fn key_event(ascii: u8, keycode: u8, modifier: u8, press: bool) -> Option<AppEve
     })
 }
 
-/// ファイルを開き、fd を返す。書き込みは受け付けない。
+/// ファイルを開き、fd を返す。`@stdin` は標準入力の 0。
 fn open_file(path: u64, flags: u64) -> (u64, u64) {
-    if flags != 0 {
-        return (0, EINVAL);
-    }
     let Some(bytes) = user_cstr(path) else {
         return (0, EFAULT);
     };
     let Ok(text) = core::str::from_utf8(bytes) else {
         return (0, EINVAL);
     };
-    let (found, post_slash) = crate::fat::find_path(text);
-    let Some(entry) = found else {
-        return (0, ENOENT);
-    };
-    if post_slash || entry.is_dir() {
-        return (0, ENOENT);
+    if text == "@stdin" {
+        return (0, 0);
     }
-    let fd = crate::task::alloc_fd(entry.cluster, entry.size);
+    let access = flags & 3;
+    let writable = access == O_WRONLY || access == O_RDWR;
+    let located = crate::fat::locate(text);
+    let loc = match located {
+        Some((loc, post_slash, is_dir)) => {
+            if post_slash || is_dir {
+                return (0, EISDIR);
+            }
+            loc
+        }
+        None => {
+            if flags & O_CREAT == 0 {
+                return (0, ENOENT);
+            }
+            match crate::fat::create_file(text) {
+                Ok(loc) => loc,
+                Err(crate::fat::CreateError::IsDirectory) => return (0, EISDIR),
+                Err(crate::fat::CreateError::NoSuchEntry) => return (0, ENOENT),
+                Err(crate::fat::CreateError::NoSpace) => return (0, ENOSPC),
+                Err(crate::fat::CreateError::BadName) => return (0, EINVAL),
+            }
+        }
+    };
+    // `"w"` は先頭から上書きする。追記はまだ無い。
+    if writable {
+        crate::fat::truncate(loc.entry_offset);
+    }
+    let fd = crate::task::alloc_fd(loc.entry_offset, writable);
     if fd == 0 {
         return (0, EINVAL);
     }
     (fd, 0)
 }
 
-/// fd から読む。戻り値は読めたバイト数。
+/// fd から読む。戻り値は読めたバイト数。0 は終わり。
 fn read_file(fd: u64, buf: u64, len: u64) -> (u64, u64) {
-    let Some(file) = crate::task::file_of(fd) else {
-        return (0, EBADF);
-    };
     if buf < APP_BASE {
         return (0, EFAULT);
     }
     if len == 0 {
         return (0, 0);
     }
-    let mut n = len as usize;
-    if n > 1024 {
-        n = 1024;
+    match crate::task::desc_of(fd) {
+        Some(crate::task::FileDesc::Terminal) if fd == 0 => read_stdin(buf),
+        Some(crate::task::FileDesc::File {
+            entry_offset,
+            offset,
+            ..
+        }) => {
+            let Some((cluster, size)) = crate::fat::file_meta(entry_offset) else {
+                return (0, EBADF);
+            };
+            let mut n = len as usize;
+            if n > 1024 {
+                n = 1024;
+            }
+            let mut tmp = [0u8; 1024];
+            let got = crate::fat::read_at(cluster, size, offset, &mut tmp[..n]);
+            unsafe {
+                core::ptr::copy_nonoverlapping(tmp.as_ptr(), buf as *mut u8, got);
+            }
+            crate::task::advance_fd(fd, got as u32);
+            (got as u64, 0)
+        }
+        _ => (0, EBADF),
     }
-    let mut tmp = [0u8; 1024];
-    let got = crate::fat::read_at(file.first_cluster, file.size, file.offset, &mut tmp[..n]);
+}
+
+/// キーを1つ待ち、押された文字を1バイト返す。Ctrl-D なら 0。
+fn read_stdin(buf: u64) -> (u64, u64) {
+    loop {
+        if let Some((ascii, keycode, modifier, press)) = crate::mainloop::take_pending_key() {
+            if let Some(result) = stdin_key(buf, ascii, keycode, modifier, press) {
+                return result;
+            }
+            continue;
+        }
+        let message = if let Some(pending) = crate::mainloop::take_pending_app() {
+            pending
+        } else {
+            crate::task::receive_message()
+        };
+        match message {
+            crate::mainloop::Message::Key {
+                ascii,
+                keycode,
+                modifier,
+                press,
+            } => {
+                if let Some(result) = stdin_key(buf, ascii, keycode, modifier, press) {
+                    return result;
+                }
+            }
+            crate::mainloop::Message::Timer { value }
+                if value == crate::terminal::BLINK =>
+            {
+                // 入力待ちの点滅は、あとでターミナルが拾う。
+            }
+            _ => {}
+        }
+    }
+}
+
+fn stdin_key(buf: u64, ascii: u8, keycode: u8, modifier: u8, press: bool) -> Option<(u64, u64)> {
+    if !press {
+        return None;
+    }
+    let ctrl = modifier & (crate::keyboard::MOD_LCTRL | crate::keyboard::MOD_RCTRL) != 0;
+    if ctrl {
+        let mut shown = [b'^', 0];
+        shown[1] = upper_ascii(ascii);
+        crate::terminal::write_app(&shown);
+        if keycode == KEY_D {
+            return Some((0, 0));
+        }
+        return None;
+    }
+    if ascii == 0 {
+        return None;
+    }
     unsafe {
-        core::ptr::copy_nonoverlapping(tmp.as_ptr(), buf as *mut u8, got);
+        *(buf as *mut u8) = ascii;
     }
-    crate::task::advance_fd(fd, got as u32);
-    (got as u64, 0)
+    crate::terminal::write_app(&[ascii]);
+    Some((1, 0))
+}
+
+fn upper_ascii(c: u8) -> u8 {
+    if c >= b'a' && c <= b'z' {
+        c - 32
+    } else {
+        c
+    }
 }
 
 /// アプリ用タイマを作る。戻り値は、実際の期限をミリ秒に直した値。

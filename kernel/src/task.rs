@@ -99,28 +99,25 @@ pub struct Task {
     os_stack_slot: u64,
     /// このタスクのアプリが使っているフレーム。
     app_frames: Vec<u64>,
-    /// アプリが開いたファイル。添字 0 は fd 3。
-    files: [OpenFile; 8],
+    /// アプリのファイル記述子。0 は標準入力、1 は標準出力、2 は標準エラー。
+    files: [FileDesc; 11],
 }
 
-/// アプリから見えるファイル。読み位置は OS が持つ。
+/// アプリから見えるファイル記述子。
+///
+/// C++ では `FileDescriptor` を仮想関数で分け、端末とファイルが継承する。
+/// Rust では継承の代わりに、種類を enum で持つ。読み書きの分岐は呼び出し側が行う。
 #[derive(Clone, Copy)]
-pub struct OpenFile {
-    pub used: bool,
-    pub first_cluster: u32,
-    pub size: u32,
-    pub offset: u32,
-}
-
-impl OpenFile {
-    const fn empty() -> Self {
-        Self {
-            used: false,
-            first_cluster: 0,
-            size: 0,
-            offset: 0,
-        }
-    }
+pub enum FileDesc {
+    Empty,
+    /// 端末。読みはキー、書きはいまのターミナル。
+    Terminal,
+    /// FAT 上のファイル。位置はディレクトリエントリの番地で覚える。
+    File {
+        entry_offset: usize,
+        offset: u32,
+        writable: bool,
+    },
 }
 
 pub struct TaskManager {
@@ -152,7 +149,7 @@ pub fn init() {
             messages: ArrayQueue::new(Message::zero()),
             os_stack_slot: 0,
             app_frames: Vec::new(),
-            files: [OpenFile::empty(); 8],
+            files: [FileDesc::Empty; 11],
         };
         NEXT_ID = 2;
         let mut manager = TaskManager {
@@ -217,7 +214,7 @@ pub fn new_task(entry: extern "C" fn(), stack_size: usize, level: usize) -> u64 
                     messages: ArrayQueue::new(Message::zero()),
                     os_stack_slot: 0,
                     app_frames: Vec::new(),
-                    files: [OpenFile::empty(); 8],
+                    files: [FileDesc::Empty; 11],
                 });
                 // 新規タスクは起床させて、実行できるようにする。
                 manager.tasks[index].sleeping = false;
@@ -253,24 +250,34 @@ pub fn push_app_frame(frame: u64) -> bool {
     }
 }
 
+/// アプリ起動時に、標準入出力を端末へつなぐ。
+pub fn open_stdio() {
+    unsafe {
+        if let Some(manager) = (*addr_of_mut!(MANAGER)).as_mut() {
+            let current = manager.current;
+            manager.tasks[current].files[0] = FileDesc::Terminal;
+            manager.tasks[current].files[1] = FileDesc::Terminal;
+            manager.tasks[current].files[2] = FileDesc::Terminal;
+        }
+    }
+}
+
 /// 空きの fd を探し、ファイルを登録する。戻り値は fd。空きが無ければ 0。
-pub fn alloc_fd(first_cluster: u32, size: u32) -> u64 {
+pub fn alloc_fd(entry_offset: usize, writable: bool) -> u64 {
     unsafe {
         let Some(manager) = (*addr_of_mut!(MANAGER)).as_mut() else {
             return 0;
         };
         let current = manager.current;
-        let mut i = 0;
-        while i < 8 {
-            if !manager.tasks[current].files[i].used {
-                manager.tasks[current].files[i] = OpenFile {
-                    used: true,
-                    first_cluster,
-                    size,
+        let mut i = 3;
+        while i < 11 {
+            if matches!(manager.tasks[current].files[i], FileDesc::Empty) {
+                manager.tasks[current].files[i] = FileDesc::File {
+                    entry_offset,
                     offset: 0,
+                    writable,
                 };
-                // 0, 1, 2 は標準入出力のために空けておく。
-                return (i as u64) + 3;
+                return i as u64;
             }
             i += 1;
         }
@@ -278,31 +285,33 @@ pub fn alloc_fd(first_cluster: u32, size: u32) -> u64 {
     }
 }
 
-/// fd のファイルを返す。
-pub fn file_of(fd: u64) -> Option<OpenFile> {
-    if fd < 3 || fd >= 11 {
+/// fd の記述子を返す。
+pub fn desc_of(fd: u64) -> Option<FileDesc> {
+    if fd >= 11 {
         return None;
     }
     unsafe {
         let manager = (*addr_of_mut!(MANAGER)).as_ref()?;
-        let file = manager.tasks[manager.current].files[(fd - 3) as usize];
-        if file.used {
-            Some(file)
-        } else {
+        let desc = manager.tasks[manager.current].files[fd as usize];
+        if matches!(desc, FileDesc::Empty) {
             None
+        } else {
+            Some(desc)
         }
     }
 }
 
-/// fd の読み位置を進める。
+/// fd の読み書き位置を進める。
 pub fn advance_fd(fd: u64, bytes: u32) {
-    if fd < 3 || fd >= 11 {
+    if fd >= 11 {
         return;
     }
     unsafe {
         if let Some(manager) = (*addr_of_mut!(MANAGER)).as_mut() {
-            let file = &mut manager.tasks[manager.current].files[(fd - 3) as usize];
-            file.offset = file.offset.saturating_add(bytes);
+            if let FileDesc::File { offset, .. } = &mut manager.tasks[manager.current].files[fd as usize]
+            {
+                *offset = offset.saturating_add(bytes);
+            }
         }
     }
 }
@@ -312,7 +321,7 @@ pub fn close_all_files() {
     unsafe {
         if let Some(manager) = (*addr_of_mut!(MANAGER)).as_mut() {
             let current = manager.current;
-            manager.tasks[current].files = [OpenFile::empty(); 8];
+            manager.tasks[current].files = [FileDesc::Empty; 11];
         }
     }
 }

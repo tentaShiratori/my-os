@@ -31,6 +31,7 @@ pub fn run(name: &str, args: &[&str]) -> Option<i32> {
     if file.len() < 4 || file[0] != 0x7f || file[1] != b'E' || file[2] != b'L' || file[3] != b'F' {
         return Some(-1);
     }
+    crate::task::open_stdio();
     let ret = run_elf(&file, args);
     crate::task::close_all_files();
     Some(ret)

@@ -82,8 +82,20 @@ impl AppEvent {
     }
 }
 
+/// 標準入力のファイル番号。
+pub const FD_STDIN: u64 = 0;
 /// 標準出力のファイル番号。
 pub const FD_STDOUT: u64 = 1;
+/// 標準エラーのファイル番号。
+pub const FD_STDERR: u64 = 2;
+/// 読み取り専用。
+pub const O_RDONLY: u64 = 0;
+/// 書き込み専用。
+pub const O_WRONLY: u64 = 1;
+/// 読み書き。
+pub const O_RDWR: u64 = 2;
+/// ファイルが無ければ作る。newlib と同じ 0x200。
+pub const O_CREAT: u64 = 0x200;
 
 #[panic_handler]
 fn panic(_info: &PanicInfo) -> ! {
@@ -132,7 +144,7 @@ pub fn log_cstr(level: u64, text: *const u8) {
     syscall(SYS_LOG, level, text as u64, 0, 0, 0, 0);
 }
 
-/// ファイル番号へバイト列を書く。いまは 1 だけがターミナル。
+/// ファイル番号へバイト列を書く。1 と 2 は端末、開いたファイルならそのファイル。
 pub fn put_bytes(fd: u64, bytes: &[u8]) -> Result<u64, u64> {
     let (value, error) = syscall(
         SYS_PUT_STRING,

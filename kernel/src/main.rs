@@ -24,9 +24,11 @@ mod pci;
 mod queue;
 mod segment;
 mod stack;
+mod syscall;
 mod task;
 mod terminal;
 mod timer;
+mod tss;
 mod window;
 mod xhci;
 
@@ -270,6 +272,9 @@ fn initialize_kernel(
     interrupt::init(segment::KERNEL_CS);
     paging::init_identity();
     memory::init();
+    // リング3の割り込みは、TSS の RSP0 をスタックに使う。
+    tss::init();
+    syscall::init();
     if !volume.is_null() {
         unsafe {
             VOLUME = *volume;

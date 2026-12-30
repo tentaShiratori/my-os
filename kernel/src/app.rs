@@ -1,21 +1,29 @@
-//! ディスク上のアプリを、高い仮想アドレスへ置いて実行する。
+//! ディスク上のアプリを、高い仮想アドレスへ置いてリング3で実行する。
 //!
 //! アプリは `0xffff800000000000` にリンクしてある。
-//! 低い番地のヒープへそのまま置くと、ファイルに書かれた番地と実行時の番地がずれる。
-//! ページングで、リンク時と同じ番地から見えるようにする。
+//! リング3からは、user ビットの立ったページしか触れない。
+//! 引数はカーネルのヒープではなく、アプリから見えるページへ置く。
 
 use crate::fat;
 use crate::interrupt;
 use crate::paging;
-use alloc::vec::Vec;
+use crate::segment;
+use core::arch::naked_asm;
 
 const PT_LOAD: u32 = 1;
 const APP_BASE: u64 = 0xffff_8000_0000_0000;
+/// アプリのスタック。1ページ。伸びる向きは下。
+const STACK_PAGE: u64 = 0xffff_ffff_ffff_e000;
+/// 引数のページ。ポインタの並びと文字列を置く。
+const ARG_PAGE: u64 = 0xffff_ffff_ffff_f000;
+/// スタックの先頭。最初の push で STACK_PAGE の末尾へ書く。
+const STACK_TOP: u64 = 0xffff_ffff_ffff_f000;
 
-/// ファイルを探して実行する。見つかれば戻り値、無ければ `None`。
+/// ファイルを探して実行する。見つかれば、戻ってきたときの値。無ければ `None`。
+/// リング3のアプリは、自分ではカーネルへ戻れない。普通はここへ戻らない。
 pub fn run(name: &str, args: &[&str]) -> Option<i32> {
     let file = fat::read_file(name)?;
-    // メッセージ待ちのあとで割り込みが止まっていると、hlt で OS 全体が止まる。
+    // メッセージ待ちのあとで割り込みが止まっていると、アプリ中の割り込みも止まる。
     interrupt::enable();
     if file.len() >= 4 && file[0] == 0x7f && file[1] == b'E' && file[2] == b'L' && file[3] == b'F' {
         Some(run_elf(&file, args))
@@ -31,12 +39,7 @@ fn run_raw(file: &[u8], args: &[&str]) -> i32 {
     unsafe {
         core::ptr::copy_nonoverlapping(file.as_ptr(), APP_BASE as *mut u8, file.len());
     }
-    let (argc, argv, _keep) = make_args(args);
-    let start: extern "sysv64" fn(i32, *const *const u8) -> i32 =
-        unsafe { core::mem::transmute(APP_BASE) };
-    let ret = start(argc, argv);
-    paging::unmap_app();
-    ret
+    start_user(APP_BASE, args)
 }
 
 fn run_elf(file: &[u8], args: &[&str]) -> i32 {
@@ -96,37 +99,80 @@ fn run_elf(file: &[u8], args: &[&str]) -> i32 {
         i += 1;
     }
 
-    let (argc, argv, _keep) = make_args(args);
-    let start: extern "sysv64" fn(i32, *const *const u8) -> i32 =
-        unsafe { core::mem::transmute(entry) };
-    let ret = start(argc, argv);
-    paging::unmap_app();
-    ret
+    start_user(entry, args)
 }
 
-/// 引数の文字列と、そのポインタの並びを作る。
-fn make_args<'a>(args: &[&'a str]) -> (i32, *const *const u8, (Vec<Vec<u8>>, Vec<*const u8>)) {
-    let mut strings = Vec::new();
+/// スタックと引数を用意し、リング3へ移る。
+fn start_user(entry: u64, args: &[&str]) -> i32 {
+    if paging::map_app_range(STACK_PAGE, 4096).is_err()
+        || paging::map_app_range(ARG_PAGE, 4096).is_err()
+    {
+        paging::unmap_app();
+        return -1;
+    }
+    let argc = write_args(args);
+    // rdi=argc, rsi=argv。リング3の入口がこの約束で受け取る。
+    call_app(
+        argc,
+        ARG_PAGE,
+        segment::APP_SS as u64,
+        segment::APP_CS as u64,
+        entry,
+        STACK_TOP,
+    );
+    paging::unmap_app();
+    0
+}
+
+/// 引数を、アプリから見えるページへ写す。戻り値は argc。
+fn write_args(args: &[&str]) -> i32 {
+    unsafe {
+        core::ptr::write_bytes(ARG_PAGE as *mut u8, 0, 4096);
+    }
+    let mut argc = 0usize;
+    let mut text_at = ARG_PAGE + 33 * 8;
     let mut i = 0;
-    while i < args.len() && i < 32 {
-        let mut one = Vec::new();
-        for byte in args[i].as_bytes() {
-            one.push(*byte);
+    while i < args.len() && argc < 32 {
+        let bytes = args[i].as_bytes();
+        let need = bytes.len() + 1;
+        // ARG_PAGE は番地のいちばん上付近なので、足し算ではなく差で見る。
+        if text_at - ARG_PAGE + need as u64 > 4096 {
+            break;
         }
-        one.push(0);
-        strings.push(one);
+        unsafe {
+            let slot = (ARG_PAGE as *mut u64).add(argc);
+            *slot = text_at;
+            core::ptr::copy_nonoverlapping(bytes.as_ptr(), text_at as *mut u8, bytes.len());
+            *(text_at as *mut u8).add(bytes.len()) = 0;
+        }
+        text_at += need as u64;
+        argc += 1;
         i += 1;
     }
-    let mut pointers = Vec::new();
-    let mut i = 0;
-    while i < strings.len() {
-        pointers.push(strings[i].as_ptr());
-        i += 1;
+    unsafe {
+        *(ARG_PAGE as *mut u64).add(argc) = 0;
     }
-    pointers.push(core::ptr::null());
-    let argc = strings.len() as i32;
-    let argv = pointers.as_ptr();
-    (argc, argv, (strings, pointers))
+    argc as i32
+}
+
+/// スタックに SS, RSP, CS, RIP を積み、far return でリング3へ移る。
+/// 第1引数と第2引数は、すでに RDI と RSI に入っている。
+#[unsafe(naked)]
+extern "sysv64" fn call_app(
+    _argc: i32,
+    _argv: u64,
+    _ss: u64,
+    _cs: u64,
+    _rip: u64,
+    _rsp: u64,
+) {
+    naked_asm!(
+        "push rdx", // SS
+        "push r9",  // RSP
+        "push rcx", // CS
+        "push r8",  // RIP
+        "retfq",
+    );
 }
 
 fn read_u16(data: &[u8], offset: usize) -> u16 {

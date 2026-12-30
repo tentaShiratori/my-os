@@ -138,11 +138,20 @@ pub fn map_app_range(virt: u64, bytes: u64) -> Result<(), &'static str> {
         return Ok(());
     }
     let start = virt & !0xfff;
-    let end = (virt + bytes + 0xfff) & !0xfff;
+    // いちばん上のページ 0xfffffffffffff000 では、足し算が桁あふれする。
+    // 終わりの番地ではなく、最後のページ番号で止める。
+    let last = virt.saturating_add(bytes - 1) & !0xfff;
     let mut page = start;
-    while page < end {
+    loop {
         map_app_page(page)?;
+        if page == last {
+            break;
+        }
         page += 4096;
+    }
+    // さっきまで「無い」と覚えていた対応を捨てる。
+    unsafe {
+        asm!("mov cr3, {}", in(reg) current_cr3(), options(nostack, preserves_flags));
     }
     Ok(())
 }
@@ -168,7 +177,8 @@ fn map_app_page(virt: u64) -> Result<(), &'static str> {
             APP_FRAMES[APP_FRAME_COUNT] = frame;
             APP_FRAME_COUNT += 1;
         }
-        *entry = frame | 0x003;
+        // present, writable, user。リング3から触れるようにする。
+        *entry = frame | 0x007;
     }
     Ok(())
 }
@@ -177,15 +187,17 @@ fn map_app_page(virt: u64) -> Result<(), &'static str> {
 unsafe fn next_table(table: u64, index: usize) -> Result<u64, &'static str> {
     let entry = (table as *mut u64).add(index);
     if *entry & 1 != 0 {
+        // 途中の表も、リング3から辿れるように user を足す。
+        *entry |= 0x004;
         return Ok(*entry & !0xfff);
     }
     let frame = crate::memory::allocate(1)?;
     core::ptr::write_bytes(frame as *mut u8, 0, 4096);
-        if APP_FRAME_COUNT < 256 {
+    if APP_FRAME_COUNT < 256 {
         APP_FRAMES[APP_FRAME_COUNT] = frame;
         APP_FRAME_COUNT += 1;
     }
-    *entry = frame | 0x003;
+    *entry = frame | 0x007;
     Ok(frame)
 }
 
@@ -193,9 +205,9 @@ unsafe fn next_table(table: u64, index: usize) -> Result<u64, &'static str> {
 pub fn unmap_app() {
     let pml4 = current_cr3() & !0xfff;
     unsafe {
-        // アプリは PML4 の 256 番だけを使う前提。
-        let entry = (pml4 as *mut u64).add(256);
-        *entry = 0;
+        // アプリ本体は 256 番、スタックと引数は 511 番。
+        *(pml4 as *mut u64).add(256) = 0;
+        *(pml4 as *mut u64).add(511) = 0;
         let mut i = 0;
         while i < APP_FRAME_COUNT {
             crate::memory::free(APP_FRAMES[i], 1);

@@ -1,0 +1,9 @@
+[package]
+name = "onlyhlt"
+version = "0.1.0"
+edition = "2021"
+description = "hlt して止まるだけの、最初のアプリ"
+
+[[bin]]
+name = "onlyhlt"
+path = "src/main.rs"

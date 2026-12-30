@@ -1,0 +1,9 @@
+[package]
+name = "rpn"
+version = "0.1.0"
+edition = "2021"
+description = "逆ポーランド記法の計算機"
+
+[[bin]]
+name = "rpn"
+path = "src/main.rs"

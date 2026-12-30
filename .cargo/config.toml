@@ -1,5 +1,6 @@
 # カーネルは ELF として、決めた番地へ配置する。
 # ブートローダは UEFI アプリなので、この設定は使わない。
+# アプリを作るときは、scripts が RUSTFLAGS でこの指定を上書きする。
 [target.x86_64-unknown-none]
 rustflags = [
     "-C", "link-arg=-Tkernel/linker.ld",

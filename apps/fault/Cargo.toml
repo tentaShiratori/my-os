@@ -1,0 +1,12 @@
+[package]
+name = "fault"
+version = "0.1.0"
+edition = "2021"
+description = "わざと例外を起こすアプリ"
+
+[dependencies]
+syscall = { path = "../syscall" }
+
+[[bin]]
+name = "fault"
+path = "src/main.rs"

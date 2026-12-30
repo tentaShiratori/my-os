@@ -23,10 +23,11 @@ pub fn init() {
     while i < memory_map::descriptor_count() {
         if let Some(desc) = memory_map::descriptor(i) {
             let end = desc.physical_start + desc.number_of_pages * PAGE_SIZE;
-            if end > max_end {
-                max_end = end;
-            }
+            // 使えるメモリの終わりを総量にする。4GiB 付近の MMIO は数に入れない。
             if memory_map::is_available(desc.type_) {
+                if end > max_end {
+                    max_end = end;
+                }
                 mark_range(desc.physical_start, end, false);
             }
         }
@@ -79,6 +80,16 @@ pub fn free(start_addr: u64, num_frames: usize) {
 pub fn bitmap_range() -> (u64, u64) {
     let start = addr_of_mut!(BITMAP) as u64;
     (start, start + MAP_BYTES as u64)
+}
+
+/// 管理しているフレームの総数。
+pub fn total_frames() -> usize {
+    unsafe { FRAME_COUNT }
+}
+
+/// 割り当て済みのフレーム数。
+pub fn allocated_frames() -> usize {
+    total_frames().saturating_sub(available_frames())
 }
 
 pub fn available_frames() -> usize {

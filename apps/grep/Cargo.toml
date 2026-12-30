@@ -1,0 +1,12 @@
+[package]
+name = "grep"
+version = "0.1.0"
+edition = "2021"
+description = "ファイルから、パターンに合う行を探すアプリ"
+
+[dependencies]
+syscall = { path = "../syscall" }
+
+[[bin]]
+name = "grep"
+path = "src/main.rs"

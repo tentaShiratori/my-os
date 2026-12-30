@@ -1,0 +1,13 @@
+[package]
+name = "lines"
+version = "0.1.0"
+edition = "2021"
+description = "放射状の線を引くアプリ"
+
+[dependencies]
+syscall = { path = "../syscall" }
+libm = "0.2"
+
+[[bin]]
+name = "lines"
+path = "src/main.rs"

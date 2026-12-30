@@ -1,0 +1,12 @@
+[package]
+name = "winjpn"
+version = "0.1.0"
+edition = "2021"
+description = "窓に日本語を書くアプリ"
+
+[dependencies]
+syscall = { path = "../syscall" }
+
+[[bin]]
+name = "winjpn"
+path = "src/main.rs"

@@ -1,0 +1,12 @@
+[package]
+name = "onlyhlt"
+version = "0.1.0"
+edition = "2021"
+description = "すぐに終わる、最初のアプリ"
+
+[dependencies]
+syscall = { path = "../syscall" }
+
+[[bin]]
+name = "onlyhlt"
+path = "src/main.rs"

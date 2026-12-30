@@ -1,15 +1,20 @@
-//! カーネル。ヒープを用意し、ウィンドウを重ねてマウスを動かす。
+//! カーネル。枠付きウィンドウを重ね、マウスで動かせるようにする。
 
 #![no_std]
 #![no_main]
 
 extern crate alloc;
 
+mod acpi;
+mod app;
 mod console;
+mod fat;
 mod font;
 mod graphics;
 mod heap;
 mod interrupt;
+mod kanji;
+mod keyboard;
 mod layer;
 mod mainloop;
 mod memory;
@@ -17,14 +22,19 @@ mod memory_map;
 mod mouse;
 mod paging;
 mod pci;
+mod pipe;
 mod queue;
 mod segment;
 mod stack;
+mod syscall;
+mod task;
+mod terminal;
 mod timer;
+mod tss;
 mod window;
 mod xhci;
 
-use common::{FrameBufferConfig, MemoryMap, PixelColor};
+use common::{FrameBufferConfig, MemoryMap, PixelColor, VolumeImage};
 use core::panic::PanicInfo;
 use font::write_string;
 use layer::Layer;
@@ -50,8 +60,10 @@ const CONSOLE_Y: i32 = 0;
 pub extern "sysv64" fn kernel_main(
     config: *const FrameBufferConfig,
     memory_map: *const MemoryMap,
+    rsdp: *const u8,
+    volume: *const VolumeImage,
 ) -> ! {
-    stack::switch_and_run(config, memory_map)
+    stack::switch_and_run(config, memory_map, rsdp, volume)
 }
 
 /// 専用スタック上で動く、本来のカーネル処理。
@@ -59,13 +71,228 @@ pub extern "sysv64" fn kernel_main(
 pub extern "sysv64" fn kernel_main_new_stack(
     config: *const FrameBufferConfig,
     memory_map: *const MemoryMap,
+    rsdp: *const u8,
+    volume: *const VolumeImage,
 ) -> ! {
     interrupt::disable();
+    initialize_kernel(config, memory_map, rsdp, volume);
 
+    console::init();
+    setup_layers();
+    print_memory_map();
+    pci::scan_all();
+    print_pci_list();
+    match fat::init(unsafe { volume_ref() }) {
+        Ok(()) => printk!("FAT ready\n"),
+        Err(message) => printk!("FAT error: {}\n", message),
+    }
+    kanji::init();
+    print_acpi();
+    printk!("APIC timer freq: {} Hz\n", timer::frequency());
+
+    let (width, height) = graphics::screen_size();
+    let cursor_id = mouse_layer_id();
+    let mut cursor = MouseCursor::new(Vector2D::new(200, 160), cursor_id);
+    layer::with_layers(|layers| {
+        layers.move_to(cursor_id, 200, 160);
+    });
+
+    // 0.5 秒ごとにカーソルを点滅させる。1 tick は 10 ミリ秒。
+    timer::add_timer(timer::tick() + 50, BLINK_TIMER);
+
+    // マウスのレイヤを用意したあとで、最初のターミナルタスクを作る。
+    task::init();
+    task::new_task(idle_entry, 32 * 1024, 0);
+
+    match pci::find_xhci() {
+        Some(device) => match setup_mouse_with_interrupt(&device) {
+            Ok(()) => printk!("xHCI interrupt ready. Move the mouse.\n"),
+            Err(message) => printk!("xHCI error: {}\n", message),
+        },
+        None => printk!("xHCI controller not found\n"),
+    }
+
+    // アプリの syscall はこのタスクのスタックで動く。描画で足りるよう広めに取る。
+    let terminal_task = task::new_task(terminal::task_entry, 64 * 1024, 1);
+    terminal::set_task(terminal_task);
+    terminal::bind_layer_task(terminal::layer_id(), terminal_task);
+    terminal::start_live();
+
+    interrupt::enable();
+
+    let mut text = TextBox::new();
+    let mut cursor_on = true;
+    let mut prev_buttons = 0u8;
+    let mut prev_mouse_x = cursor.pos.x;
+    let mut prev_mouse_y = cursor.pos.y;
+    draw_text_box(&text, cursor_on);
+
+    loop {
+        let message = mainloop::wait_for_message();
+        match message {
+            mainloop::Message::Mouse { dx, dy, buttons } => {
+                cursor.on_report(dx as i32, dy as i32, buttons, width as i32, height as i32);
+                terminal::sync_focus();
+                // つかんで動かしているあいだは、アプリへマウスを送らない。
+                if !cursor.dragging() {
+                    send_mouse_to_app(
+                        cursor.pos.x,
+                        cursor.pos.y,
+                        prev_mouse_x,
+                        prev_mouse_y,
+                        prev_buttons,
+                        buttons,
+                    );
+                }
+                prev_buttons = buttons;
+                prev_mouse_x = cursor.pos.x;
+                prev_mouse_y = cursor.pos.y;
+            }
+            mainloop::Message::Timer { value } => {
+                if value == BLINK_TIMER {
+                    cursor_on = !cursor_on;
+                    draw_text_box(&text, cursor_on);
+                    timer::add_timer(timer::tick() + 50, BLINK_TIMER);
+                }
+            }
+            mainloop::Message::Key {
+                ascii,
+                keycode,
+                modifier,
+                press,
+            } => {
+                // F2 のキーコードは 59。押したときだけ、新しいターミナルを作る。
+                if press && keycode == 59 {
+                    terminal::spawn_windowed();
+                }
+                let active = active_layer();
+                if active == Some(text_window_id()) {
+                    if press {
+                        text.input(ascii);
+                        cursor_on = true;
+                        draw_text_box(&text, cursor_on);
+                    }
+                } else if let Some(layer) = active {
+                    // アクティブな窓にタスクが結びついていれば、そこへキーを送る。
+                    let dest = terminal::task_for_layer(layer);
+                    if dest != 0 {
+                        task::send_message(
+                            dest,
+                            mainloop::Message::Key {
+                                ascii,
+                                keycode,
+                                modifier,
+                                press,
+                            },
+                        );
+                    } else if press && ascii != 0 {
+                        printk!("key {}\n", ascii as char);
+                    }
+                } else if press && ascii != 0 {
+                    printk!("key {}\n", ascii as char);
+                }
+            }
+            mainloop::Message::WindowOp { from, op } => {
+                mainloop::run_window_op(op);
+                terminal::sync_focus();
+                task::send_message(from, mainloop::Message::Done);
+            }
+            mainloop::Message::Done => {}
+            mainloop::Message::WindowClose { .. } => {}
+            // マウスとアプリ用タイマは、窓の持ち主のタスクへ送る。メインでは使わない。
+            mainloop::Message::MouseMove { .. }
+            | mainloop::Message::MouseButton { .. }
+            | mainloop::Message::WindowActive { .. } => {}
+        }
+    }
+}
+
+extern "C" fn idle_entry() {
+    loop {
+        // することが無いときは CPU を休ませる。
+        interrupt::enable_and_halt();
+    }
+}
+
+const BLINK_TIMER: i64 = 1;
+const TEXT_MAX: usize = 18;
+
+struct TextBox {
+    chars: [u8; TEXT_MAX],
+    len: usize,
+}
+
+impl TextBox {
+    fn new() -> Self {
+        Self {
+            chars: [0; TEXT_MAX],
+            len: 0,
+        }
+    }
+
+    fn input(&mut self, ascii: u8) {
+        if ascii == 0x08 {
+            if self.len > 0 {
+                self.len -= 1;
+                self.chars[self.len] = 0;
+            }
+            return;
+        }
+        if ascii < 0x20 || ascii > 0x7e {
+            return;
+        }
+        // 幅を超えたら、それ以上は足さない。
+        if self.len >= TEXT_MAX {
+            return;
+        }
+        self.chars[self.len] = ascii;
+        self.len += 1;
+    }
+
+    fn as_str(&self) -> &str {
+        unsafe { core::str::from_utf8_unchecked(&self.chars[..self.len]) }
+    }
+}
+
+fn draw_text_box(text: &TextBox, cursor_on: bool) {
+    let id = text_window_id();
+    layer::with_layers(|layers| {
+        let window = &mut layers.layer_mut(id).window;
+        window.fill_rect(4, 24, 152, 24, window::rgb(0xffffff));
+        window.write_string(
+            8,
+            28,
+            text.as_str(),
+            window::rgb(0x000000),
+            Some(window::rgb(0xffffff)),
+            &font::FONT_UNSCII_16,
+        );
+        if cursor_on {
+            let x = 8 + (text.len as u32) * font::FONT_WIDTH;
+            window.fill_rect(x, 28, 2, 16, window::rgb(0x000000));
+        }
+        layers.draw_id(id);
+    });
+}
+
+static mut VOLUME: VolumeImage = VolumeImage {
+    data: core::ptr::null(),
+    bytes: 0,
+};
+
+unsafe fn volume_ref() -> &'static VolumeImage {
+    &*core::ptr::addr_of!(VOLUME)
+}
+
+fn initialize_kernel(
+    config: *const FrameBufferConfig,
+    memory_map: *const MemoryMap,
+    _rsdp: *const u8,
+    volume: *const VolumeImage,
+) {
     if config.is_null() || memory_map.is_null() {
         loop {}
     }
-
     let config = unsafe { *config };
     if !graphics::init(config) {
         loop {}
@@ -86,6 +313,14 @@ pub extern "sysv64" fn kernel_main_new_stack(
     interrupt::init(segment::KERNEL_CS);
     paging::init_identity();
     memory::init();
+    // リング3の割り込みは、TSS の RSP0 をスタックに使う。
+    tss::init();
+    syscall::init();
+    if !volume.is_null() {
+        unsafe {
+            VOLUME = *volume;
+        }
+    }
     reserve_used_regions(&boot_map);
 
     if heap::init().is_err() {
@@ -98,44 +333,64 @@ pub extern "sysv64" fn kernel_main_new_stack(
         );
         loop {}
     }
-    timer::init();
-
-    console::init();
-    setup_layers();
-
-    // 先に計測してスクロールさせる。そのあとで、残したい表示を書く。
-    measure_draw_and_scroll();
-    print_memory_map();
-    pci::scan_all();
-    print_pci_list();
-
-    let (width, height) = graphics::screen_size();
-    let cursor_id = mouse_layer_id();
-    let mut cursor = MouseCursor::new(Vector2D::new(200, 160), cursor_id);
-    layer::with_layers(|layers| {
-        layers.move_to(cursor_id, 200, 160);
-        layers.draw_rect(200, 160, mouse::CURSOR_WIDTH, mouse::CURSOR_HEIGHT);
-    });
-
-    match pci::find_xhci() {
-        Some(device) => match setup_mouse_with_interrupt(&device) {
-            Ok(()) => printk!("xHCI interrupt ready. Move the mouse.\n"),
-            Err(message) => printk!("xHCI error: {}\n", message),
-        },
-        None => printk!("xHCI controller not found\n"),
+    graphics::init_back_buffer();
+    if acpi::init(_rsdp).is_err() {
+        // コンソールがまだ無いので、失敗はあとで表示する。
+        unsafe {
+            ACPI_FAILED = true;
+        }
     }
+    timer::init();
+}
 
-    interrupt::enable();
+static mut ACPI_FAILED: bool = false;
 
-    loop {
-        let message = mainloop::wait_for_message();
-        cursor.move_by(
-            message.dx as i32,
-            message.dy as i32,
-            width as i32,
-            height as i32,
+fn print_acpi() {
+    if unsafe { ACPI_FAILED } {
+        printk!("ACPI error\n");
+        return;
+    }
+    if let Some(info) = acpi::info() {
+        printk!(
+            "ACPI xsdt={:#x} fadt={:#x} pm_tmr={:#x}\n",
+            info.xsdt_address,
+            info.fadt_address,
+            info.pm_tmr_blk
         );
     }
+}
+
+fn draw_counter(count: u64) {
+    let id = main_window_id();
+    let mut buf = [0u8; 20];
+    let text = format_u64(count, &mut buf);
+    layer::with_layers(|layers| {
+        let window = &mut layers.layer_mut(id).window;
+        window.fill_rect(24, 28, 8 * 20, 16, window::rgb(0xffffff));
+        window.write_string(
+            24,
+            28,
+            text,
+            window::rgb(0x000000),
+            Some(window::rgb(0xffffff)),
+            &font::FONT_UNSCII_16,
+        );
+        layers.draw_id(id);
+    });
+}
+
+fn format_u64(mut value: u64, buf: &mut [u8; 20]) -> &str {
+    if value == 0 {
+        buf[0] = b'0';
+        return unsafe { core::str::from_utf8_unchecked(&buf[..1]) };
+    }
+    let mut i = 20;
+    while value > 0 {
+        i -= 1;
+        buf[i] = b'0' + (value % 10) as u8;
+        value /= 10;
+    }
+    unsafe { core::str::from_utf8_unchecked(&buf[i..]) }
 }
 
 fn setup_mouse_with_interrupt(device: &pci::PciDevice) -> Result<(), &'static str> {
@@ -151,9 +406,85 @@ fn setup_mouse_with_interrupt(device: &pci::PciDevice) -> Result<(), &'static st
 }
 
 static mut MOUSE_LAYER: usize = 0;
-
+static mut MAIN_WINDOW: usize = 0;
+static mut TEXT_WINDOW: usize = 0;
 fn mouse_layer_id() -> usize {
     unsafe { MOUSE_LAYER }
+}
+
+fn main_window_id() -> usize {
+    unsafe { MAIN_WINDOW }
+}
+
+fn text_window_id() -> usize {
+    unsafe { TEXT_WINDOW }
+}
+
+/// アクティブなアプリへ、窓の左上から見たマウスの出来事を送る。
+fn send_mouse_to_app(
+    x: i32,
+    y: i32,
+    prev_x: i32,
+    prev_y: i32,
+    prev_buttons: u8,
+    buttons: u8,
+) {
+    let Some(layer) = active_layer() else {
+        return;
+    };
+    let dest = terminal::task_for_layer(layer);
+    if dest == 0 {
+        return;
+    }
+    let mut origin_x = 0;
+    let mut origin_y = 0;
+    layer::with_layers(|layers| {
+        if layer < layers.len() {
+            origin_x = layers.layer(layer).x;
+            origin_y = layers.layer(layer).y;
+        }
+    });
+    let local_x = x - origin_x;
+    let local_y = y - origin_y;
+    let dx = x - prev_x;
+    let dy = y - prev_y;
+    if dx != 0 || dy != 0 {
+        task::send_message(
+            dest,
+            mainloop::Message::MouseMove {
+                x: local_x,
+                y: local_y,
+                dx,
+                dy,
+                buttons,
+            },
+        );
+    }
+    let changed = prev_buttons ^ buttons;
+    let mut bit = 0u8;
+    while bit < 3 {
+        let mask = 1u8 << bit;
+        if changed & mask != 0 {
+            task::send_message(
+                dest,
+                mainloop::Message::MouseButton {
+                    x: local_x,
+                    y: local_y,
+                    press: if buttons & mask != 0 { 1 } else { 0 },
+                    button: bit,
+                },
+            );
+        }
+        bit += 1;
+    }
+}
+
+fn active_layer() -> Option<usize> {
+    let mut active = None;
+    layer::with_layers(|layers| {
+        active = layers.active_id();
+    });
+    active
 }
 
 fn setup_layers() {
@@ -168,29 +499,46 @@ fn setup_layers() {
     let mut console_window = Window::new(console_w, console_h, format);
     console_window.fill(PixelColor::new(0, 0, 0));
 
+    let mut main_window = Window::new(160, 68, format);
+    window::draw_window(&mut main_window, "Hello Window", false);
+    main_window.fill_rect(4, 24, 152, 40, window::rgb(0xffffff));
+
+    let mut text_window = Window::new(160, 52, format);
+    window::draw_window(&mut text_window, "Text Box", false);
+    text_window.fill_rect(4, 24, 152, 24, window::rgb(0xffffff));
+
+    let mut term_window = Window::new(terminal::WIDTH, terminal::HEIGHT, format);
+    window::draw_window(&mut term_window, "MikanTerm", false);
+
     let cursor_window = mouse::make_cursor_window();
 
     layer::init();
     layer::with_layers(|layers| {
-        layers.add(Layer {
-            window: background,
-            x: 0,
-            y: 0,
-        });
-        let console_id = layers.add(Layer {
-            window: console_window,
-            x: CONSOLE_X,
-            y: CONSOLE_Y,
-        });
-        let mouse_id = layers.add(Layer {
-            window: cursor_window,
-            x: 200,
-            y: 160,
-        });
+        layers.add(Layer::new(background, 0, 0));
+        let console_id = layers.add(Layer::new(console_window, CONSOLE_X, CONSOLE_Y));
+        let main_id = layers.add(Layer::new(main_window, 80, 72).with_title("Hello Window"));
+        layers.set_draggable(main_id, true);
+        let text_id = layers.add(Layer::new(text_window, 280, 200).with_title("Text Box"));
+        layers.set_draggable(text_id, true);
+        let term_id = layers.add(
+            Layer::new(term_window, 100, 200).with_title("MikanTerm"),
+        );
+        layers.set_draggable(term_id, true);
+        let mouse_id = layers.add(Layer::new(cursor_window, 200, 160));
         unsafe {
             MOUSE_LAYER = mouse_id;
+            MAIN_WINDOW = main_id;
+            TEXT_WINDOW = text_id;
         }
+        layer::set_mouse_layer(mouse_id);
+        terminal::set_layer(term_id);
         console::attach_window(console_id);
+    });
+    // ターミナルの初期描画は、割り込みを止めたまま行う。
+    terminal::draw_initial();
+    layer::with_layers(|layers| {
+        // 起動直後からターミナルへ打てるように、MikanTerm を選んでおく。
+        layers.activate_clicked(terminal::layer_id(), mouse_layer_id());
         layers.draw_all();
     });
 }
@@ -216,32 +564,6 @@ fn draw_desktop_on(window: &mut Window) {
     window.fill_rect(8, bar_top + 8, 80, 24, PixelColor::new(70, 70, 70));
 }
 
-fn measure_draw_and_scroll() {
-    timer::start();
-    layer::with_layers(|layers| layers.draw_all());
-    let draw_ticks = timer::elapsed();
-    printk!("layer draw ticks: {}\n", draw_ticks);
-
-    // 画面がいっぱいになるまで改行し、遅いスクロールを測る。
-    console::set_fast_scroll(false);
-    let mut i = 0;
-    while i < console::ROWS {
-        printk!("\n");
-        i += 1;
-    }
-    timer::start();
-    console::scroll_for_measure();
-    let slow = timer::elapsed();
-
-    console::set_fast_scroll(true);
-    timer::start();
-    console::scroll_for_measure();
-    let fast = timer::elapsed();
-
-    printk!("scroll ticks slow={} fast={}\n", slow, fast);
-    printk!("layer draw ticks: {}\n", draw_ticks);
-}
-
 fn reserve_used_regions(boot_map: &MemoryMap) {
     memory::reserve(0, 0x10_0000);
 
@@ -264,6 +586,11 @@ fn reserve_used_regions(boot_map: &MemoryMap) {
     if !boot_map.buffer.is_null() {
         let start = boot_map.buffer as u64;
         memory::reserve(start, start + boot_map.bytes as u64);
+    }
+    let volume = unsafe { VOLUME };
+    if !volume.data.is_null() && volume.bytes > 0 {
+        let start = volume.data as u64;
+        memory::reserve(start, start + volume.bytes as u64);
     }
 }
 

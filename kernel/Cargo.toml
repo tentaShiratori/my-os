@@ -6,6 +6,8 @@ description = "ブートローダから起動される、最初のカーネル"
 
 [dependencies]
 common = { path = "../common" }
+# 字形の輪郭だけを読む。描画は自前で行う。
+ttf-parser = { version = "0.25", default-features = false, features = ["no-std-float"] }
 
 [[bin]]
 name = "kernel"

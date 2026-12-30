@@ -2,7 +2,7 @@
 
 x86-64 の PC で、OS を介さずに UEFI からプログラムを起動する学習用リポジトリです。
 
-いま入っているのは、第 2 章から第 9 章に相当する内容です。
+いま入っているのは、第 2 章から第 30 章に相当する内容です。
 
 - 第 2 章: UEFI アプリがメモリマップを取得し、ファイルへ保存する（履歴上の実装）
 - 第 3 章: ブートローダがカーネルを読み込み、両方からフレームバッファへピクセルを描く
@@ -12,6 +12,27 @@ x86-64 の PC で、OS を介さずに UEFI からプログラムを起動する
 - 第 7 章: 割り込みと FIFO。ポーリングをやめ、xHCI の MSI 割り込みでマウスを受け取る
 - 第 8 章: メモリマップ、専用スタック、GDT、ページング、ビットマップによる物理メモリ管理
 - 第 9 章: ヒープ、ウィンドウの重ね合わせ、APIC タイマによる描画時間の計測
+- 第 10 章: 枠付きウィンドウ、部分的な再描画、裏画面、マウスでのドラッグ
+- 第 11 章: Local APIC タイマ、論理タイマ、UEFI から渡す ACPI の RSDP
+- 第 12 章: PM タイマによる周波数測定、USB キーボード、テキストボックス
+- 第 13 章: コンテキストの保存と復元、20 ミリ秒ごとのタスク切り替え
+- 第 14 章: タスクの睡眠と起床、タスクごとの待ち行列、優先度
+- 第 15 章: 窓の操作をメインへ集める、アクティブな窓、ターミナル窓
+- 第 16 章: ターミナルへの文字入力、echo / clear / lspci、コマンド履歴
+- 第 17 章: FAT32 の起動ディスク、ボリュームの読み込み、ls
+- 第 18 章: クラスタの鎖をたどるファイル読み込み、cat、Rust のアプリ onlyhlt と rpn
+- 第 19 章: アプリを高い仮想アドレスへ置くページング
+- 第 20 章: リング3、TSS、例外の表示、システムコールによるログ
+- 第 21 章: タイマの IST、文字表示と終了のシステムコール、アプリの窓
+- 第 22 章: 矩形と線、再描画の省略、窓を閉じる操作、Ctrl-Q
+- 第 23 章: マウスとキーの出来事、アプリ用タイマ、eye / paint / timer / cube / blocks
+- 第 24 章: F2 でターミナルを増やす、タスクごとのページテーブル、noterm、アプリ例外の終了
+- 第 25 章: ディレクトリのパス、アプリの `/apps` 配置、ファイル記述子での読み込み、readfile と grep
+- 第 26 章: 標準入力、Ctrl-D、FAT へのファイル書き込み、cp
+- 第 27 章: デマンドページング、ファイルのメモリマップ、memstat、コピーオンライト
+- 第 28 章: UTF-8 の日本語表示、IPA ゴシック、`>` による標準出力のリダイレクト
+- 第 29 章: 終了コード、パイプ、sort、タスクの終了待ち
+- 第 30 章: アプリのパス、more、cat の標準入力、閉じるボタン、tview、gview
 
 UEFI の型と定数には [r-efi](https://crates.io/crates/r-efi) を使います。選んだ理由と、EDK II との関係は [docs/uefi-and-r-efi.md](docs/uefi-and-r-efi.md) に書いてあります。
 
@@ -23,7 +44,8 @@ UEFI の型と定数には [r-efi](https://crates.io/crates/r-efi) を使いま�
 4. メモリマップを取得し、UEFI のブートサービスを終了する
 5. カーネルがメモリマップを読み、専用スタック・GDT・ページテーブルを用意する
 6. ヒープを用意し、背景・コンソール・マウスをレイヤとして重ねる
-7. メモリマップと描画時間を表示し、割り込みでマウスの移動を受け取ってカーソルを動かす
+7. メモリマップと描画時間を表示し、割り込みでマウスを受け取ってカーソルを動かす
+8. 「Hello Window」に回数を出し、左ボタンでつかんで動かせる
 
 ## mise で準備・ビルド・実行
 
@@ -55,11 +77,11 @@ mise run build
 mise run run
 ```
 
-`mise install` が Rust 1.95.0 と、`x86_64-unknown-uefi` / `x86_64-unknown-none` を入れます。`mise run build` はブートローダとカーネルを作ります。`mise run run` は `esp/EFI/BOOT/BOOTX64.EFI` と `esp/kernel.elf` を置いてから QEMU を起動します。起動ディスクだけ欲しいときは `mise run image` です。
+`mise install` が Rust 1.95.0 と、`x86_64-unknown-uefi` / `x86_64-unknown-none` を入れます。`mise run build` はブートローダとカーネルを作ります。`mise run image` は `esp` フォルダを用意し、その中身を FAT32 の `disk.img` に入れます。Windows には `mkfs.fat` が無いので、イメージ作りはリポジトリ内の `fatimg`（fatfs）が行います。`mise run run` は `disk.img` から QEMU を起動します。
 
 QEMU の場所は自動で探します。Windows では PATH に無くても、`C:\Program Files\qemu\qemu-system-x86_64.exe` を見ます。見つからないときは、環境変数 `QEMU` と `OVMF_CODE` にパスを入れてください。Windows の QEMU には `edk2-x86_64-code.fd` があっても、変数ファイルの雛形 `edk2-i386-vars.fd` が無いことがあります。そのときは `mise run run` が `qemu-img create -f raw edk2-vars.fd 540672` で書き込み用の変数ファイルを作ります。
 
-第 6 章以降の USB マウス用に、起動時は常に `-device qemu-xhci,id=xhci -device usb-mouse,bus=xhci.0` を付けます。第 9 章のヒープは約 128MiB 使うので、QEMU のメモリは `-m 512M` にしています。既定の 128MiB では、カーネルやページテーブルを除くとヒープが入りません。
+第 6 章以降の USB マウス用に `-device qemu-xhci,id=xhci -device usb-mouse,bus=xhci.0` を付けます。第 12 章以降は、同じバスに `-device usb-kbd,bus=xhci.0` も付けます。第 9 章のヒープは約 128MiB 使うので、QEMU のメモリは `-m 512M` にしています。既定の 128MiB では、カーネルやページテーブルを除くとヒープが入りません。
 
 ## 必要なもの（Windows）
 
@@ -169,8 +191,9 @@ FAT のディスクイメージを自分で作る場合も、配置は同じで�
 4. ピクセル形式に合った書き込み役を選び、緑の矩形を描く
 5. 起動ディスクから `\kernel.elf` を読む
 6. ELF のロード可能なセグメントを、リンク時に決めた番地へコピーする
-7. メモリマップを取り、`ExitBootServices` を呼ぶ
-8. カーネルの入口へ飛び、フレームバッファ情報とメモリマップを渡す
+7. メモリマップを取り、`\memmap` に書いてから、ディスクの先頭 32MiB を読む
+8. `ExitBootServices` を呼ぶ
+9. カーネルの入口へ飛び、フレームバッファ情報、メモリマップ、ボリュームを渡す
 
 ### カーネル
 
@@ -184,7 +207,7 @@ FAT のディスクイメージを自分で作る場合も、配置は同じで�
 
 RGB と BGR では、フレームバッファ上のバイトの並びが違います。`RgbPixelWriter` と `BgrPixelWriter` がそれぞれの書き方を持ち、呼び出し側はトレイトだけを見ます。C++ では仮想関数と配置 new で同じことをします。Rust ではヒープがまだ無いので、書き込み役を静的領域に置き、トレイトオブジェクトとして扱います。
 
-文字表示には、再配布できる Unscii フォントを使います。8×16 の字形は 256 文字 × 16 バイトで、ライセンス表記は `kernel/src/font/LICENSE.unscii` にあります。書式付き出力は、C の `sprintf` / `printk` の代わりに、Rust の `core::fmt` と `printk!` / `log!` マクロで行います。
+文字表示には、再配布できる Unscii フォントを使います。8×16 の字形は 256 文字 × 16 バイトで、ライセンス表記は `kernel/src/font/LICENSE.unscii` にあります。日本語は IPA ゴシック（`resource/nihongo.ttf`）を使い、ライセンスは `resource/IPA_Font_License_Agreement_v1.0.txt` です。字形の輪郭は `ttf-parser` で読み、16×16 への塗りはカーネル側で行います。書式付き出力は、C の `sprintf` / `printk` の代わりに、Rust の `core::fmt` と `printk!` / `log!` マクロで行います。
 
 USB は、既存クレートがヒープや大きな USB スタックを前提にしやすいので、qemu-xhci と USB マウスに必要な範囲だけを小さく実装しています。カーソルは背景色で消すため、タスクバーに重なると表示が崩れます。重ね合わせ処理は第9章の範囲です。
 
@@ -206,7 +229,9 @@ C++ では割り込みハンドラに `__attribute__((interrupt))` を付けま�
 - `kernel/src/interrupt.rs` … IDT、割り込みの許可、EOI
 - `kernel/src/queue.rs` … 固定長の FIFO
 - `kernel/src/mainloop.rs` … 割り込みとメインループの受け渡し
-- `kernel/src/mouse.rs` … マウスカーソル
+- `kernel/src/mouse.rs` … マウスカーソルと、ウィンドウのドラッグ
+- `kernel/src/window.rs` … 影バッファ付きウィンドウと、枠・タイトルの描画
+- `kernel/src/layer.rs` … 重ね順と、範囲を限った再描画
 - `kernel/src/font/` … Unscii の字形データとライセンス
 - `kernel/linker.ld` … カーネルを 1MiB 付近へ配置する
 - `common/src/lib.rs` … フレームバッファ情報、メモリマップ、ピクセル描画のトレイト

@@ -1,6 +1,7 @@
 /target
 /esp
 /disk.img
+/esp/memmap
 /edk2-vars.fd
 *.ppm
 *.fd

@@ -27,6 +27,17 @@ pub struct MemoryMap {
     pub descriptor_size: usize,
 }
 
+/// ブートローダが読んだ、起動ディスクの先頭部分。
+///
+/// カーネルは、この中の FAT を自分で読む。上限は 32MiB。
+/// 第26章以降、カーネルはこのバッファへファイルを書く。ディスクへは戻さない。
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct VolumeImage {
+    pub data: *const u8,
+    pub bytes: usize,
+}
+
 /// UEFI 仕様の PixelRedGreenBlueReserved8BitPerColor。
 pub const PIXEL_RGB: u32 = 0;
 /// UEFI 仕様の PixelBlueGreenRedReserved8BitPerColor。

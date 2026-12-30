@@ -82,26 +82,101 @@ fn window_write(window: &mut Window, x: i32, y: i32, color: PixelColor) {
 pub struct MouseCursor {
     pub pos: Vector2D,
     layer_id: usize,
+    /// 左ボタンを押しているあいだ、つかんでいるレイヤ。
+    grabbed: Option<usize>,
+    /// 前回の左ボタン。押した瞬間だけ、つかむ判定をする。
+    prev_left: bool,
+    /// 閉じるボタンを押したレイヤ。離したとき、同じボタンの上なら閉じる。
+    close_armed: Option<usize>,
 }
 
 impl MouseCursor {
     pub fn new(pos: Vector2D, layer_id: usize) -> Self {
-        Self { pos, layer_id }
+        Self {
+            pos,
+            layer_id,
+            grabbed: None,
+            prev_left: false,
+            close_armed: None,
+        }
     }
 
-    pub fn move_by(&mut self, dx: i32, dy: i32, screen_w: i32, screen_h: i32) {
+    /// いま窓をつかんで動かしているか。
+    pub fn dragging(&self) -> bool {
+        self.grabbed.is_some()
+    }
+
+    /// 移動とボタンの状態を受け取る。左ボタンはビット0。
+    pub fn on_report(&mut self, dx: i32, dy: i32, buttons: u8, screen_w: i32, screen_h: i32) {
         let old_x = self.pos.x;
         let old_y = self.pos.y;
+        // 画面の外へ出ないようにする。端で反対側へ回り込まない。
         self.pos.x = clamp(self.pos.x + dx, 0, screen_w - 1);
         self.pos.y = clamp(self.pos.y + dy, 0, screen_h - 1);
+        let moved_x = self.pos.x - old_x;
+        let moved_y = self.pos.y - old_y;
+        let left = buttons & 1 != 0;
 
         layer::with_layers(|layers| {
             layers.move_to(self.layer_id, self.pos.x, self.pos.y);
-            // 古い位置と新しい位置の両方を描き直す。下のレイヤが戻る。
-            layers.draw_rect(old_x, old_y, CURSOR_WIDTH, CURSOR_HEIGHT);
-            layers.draw_rect(self.pos.x, self.pos.y, CURSOR_WIDTH, CURSOR_HEIGHT);
+
+            if left && !self.prev_left {
+                // 押した瞬間に、カーソルの下のいちばん手前を探す。
+                if let Some(id) = layers.find_top_at(self.pos.x, self.pos.y, self.layer_id) {
+                    layers.activate_clicked(id, self.layer_id);
+                    // タイトルバーの上で押したときだけ、窓をつかむ。
+                    let layer = layers.layer(id);
+                    let local_x = self.pos.x - layer.x;
+                    let local_y = self.pos.y - layer.y;
+                    if on_close_button(layer, local_x, local_y) {
+                        // 閉じるボタンの上では、窓をつかまない。
+                        self.close_armed = Some(id);
+                    } else if layer.draggable && local_y >= 0 && local_y < 24 {
+                        self.grabbed = Some(id);
+                    }
+                } else {
+                    layers.deactivate_all();
+                }
+            }
+            if left {
+                if let Some(id) = self.grabbed {
+                    layers.move_by(id, moved_x, moved_y);
+                }
+            } else {
+                if self.prev_left {
+                    if let Some(id) = self.close_armed {
+                        if id < layers.len() {
+                            let layer = layers.layer(id);
+                            let local_x = self.pos.x - layer.x;
+                            let local_y = self.pos.y - layer.y;
+                            if on_close_button(layer, local_x, local_y) {
+                                let dest = crate::terminal::task_for_layer(id);
+                                if dest != 0 {
+                                    crate::task::send_message(
+                                        dest,
+                                        crate::mainloop::Message::WindowClose { layer: id },
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+                self.grabbed = None;
+                self.close_armed = None;
+            }
+            self.prev_left = left;
         });
     }
+}
+
+/// タイトルバー右上の閉じるボタンの上か。ボタンは右端から 5 ピクセル内側。
+fn on_close_button(layer: &layer::Layer, local_x: i32, local_y: i32) -> bool {
+    if !layer.titled {
+        return false;
+    }
+    let width = layer.window.width() as i32;
+    let button_x = width - 21;
+    local_x >= button_x && local_x < button_x + 16 && local_y >= 5 && local_y < 19
 }
 
 fn clamp(value: i32, min: i32, max: i32) -> i32 {

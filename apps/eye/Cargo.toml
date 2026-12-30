@@ -1,0 +1,12 @@
+[package]
+name = "eye"
+version = "0.1.0"
+edition = "2021"
+description = "マウスの方向を見る目のアプリ"
+
+[dependencies]
+syscall = { path = "../syscall" }
+
+[[bin]]
+name = "eye"
+path = "src/main.rs"

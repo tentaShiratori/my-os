@@ -1,0 +1,12 @@
+[package]
+name = "blocks"
+version = "0.1.0"
+edition = "2021"
+description = "左右キーとスペースで遊ぶブロック崩し"
+
+[dependencies]
+syscall = { path = "../syscall" }
+
+[[bin]]
+name = "blocks"
+path = "src/main.rs"

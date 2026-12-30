@@ -1,0 +1,12 @@
+[package]
+name = "stars"
+version = "0.1.0"
+edition = "2021"
+description = "黒い窓に黄色い点を散らすアプリ"
+
+[dependencies]
+syscall = { path = "../syscall" }
+
+[[bin]]
+name = "stars"
+path = "src/main.rs"

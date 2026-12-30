@@ -239,3 +239,53 @@ C++ では割り込みハンドラに `__attribute__((interrupt))` を付けま�
 - `docs/uefi-and-r-efi.md` … EDK II とは何か、r-efi を使う判断
 - `mise.toml` … Rust の版と、ビルド・起動の mise タスク
 - `scripts/` … 起動ディスクの用意と、QEMU / ファームウェアの場所探し
+
+## 章ごとの差分
+
+第 1 章から第 30 章まで、各章で何が変わったかを GitHub の比較ページで左右に並べて見られます。リンク先は、その章のコードだけが出るように選んだ範囲です。各章のマージにはタグ `ch01` から `ch30` を付けています。`git diff ch10 ch11` で章の差分を見たり、`git checkout ch10` でその章の状態を出したりできます。第 10 章の比較リンクだけは、直前に入ったドキュメント用の変更を外すため、タグではなくコミットを指定しています。
+
+- 第 1 章: UEFI から起動して画面にメッセージを出す — [差分](https://github.com/tentaShiratori/my-os/compare/685bb2ece122b5df7f836818f22d9b4a04e46bd6...25f795ec1025361da3f2df3a8011768fb3591bbe?diff=split)（[PR #1](https://github.com/tentaShiratori/my-os/pull/1)）
+- 第 2 章: メモリマップを取得してファイルへ保存する — [差分](https://github.com/tentaShiratori/my-os/compare/0facdb33445c7be540b0442f915e6d6a766fceea...088023553dc0ece72d3ae75d2b6b5c4a4ad70ab5?diff=split)（[PR #2](https://github.com/tentaShiratori/my-os/pull/2)）
+- 第 3 章: ブートローダがカーネルを読み込み、フレームバッファへ描く — [差分](https://github.com/tentaShiratori/my-os/compare/a6aad4d8b0c93ce149b81f466d8faa5bd0fab4d7...0f0dcf81cd4686f6f43a2546c98872d54189c911?diff=split)（[PR #3](https://github.com/tentaShiratori/my-os/pull/3)）
+- 第 4 章: ピクセル形式に応じた描画と、メモリマップを渡すローダ — [差分](https://github.com/tentaShiratori/my-os/compare/9a339d3ef57570f1e0e75dc667d92106f0d42e95...a33f52c309ea457579c84b8643c6d8c16dc4fd43?diff=split)（[PR #7](https://github.com/tentaShiratori/my-os/pull/7)）
+- 第 5 章: 8×16 フォントの文字表示と 25×80 のコンソール — [差分](https://github.com/tentaShiratori/my-os/compare/8ba5d922cf14674a8ab7591be4b6a9e5494f9426...5138949791c7305c2443e4daa8f1781be9cf35f4?diff=split)（[PR #8](https://github.com/tentaShiratori/my-os/pull/8)）
+- 第 6 章: PCI の探索と USB マウス入力 — [差分](https://github.com/tentaShiratori/my-os/compare/0cb74e8be072fbc6f49a7d9a1ad1be4f55e5275d...031ac5f5168d489c223f4397f16a94c15910de2e?diff=split)（[PR #10](https://github.com/tentaShiratori/my-os/pull/10)）
+- 第 7 章: 割り込みと FIFO でマウスを受け取る — [差分](https://github.com/tentaShiratori/my-os/compare/919ebce00e5b4d890e8b2e6a0182bda388d21e9e...5155e9d268ca890ae38fb4502ddefce9e1d257dc?diff=split)（[PR #18](https://github.com/tentaShiratori/my-os/pull/18)）
+- 第 8 章: メモリマップ、専用スタック、GDT、ページング、物理メモリ管理 — [差分](https://github.com/tentaShiratori/my-os/compare/5155e9d268ca890ae38fb4502ddefce9e1d257dc...6b1c68b3bcf25eff7ff439664c0f59f7416562b2?diff=split)（[PR #19](https://github.com/tentaShiratori/my-os/pull/19)）
+- 第 9 章: ヒープ、ウィンドウの重ね合わせ、描画時間の計測 — [差分](https://github.com/tentaShiratori/my-os/compare/6b1c68b3bcf25eff7ff439664c0f59f7416562b2...3446644b084ce2699cc84dc8560f827ed15f5773?diff=split)（[PR #20](https://github.com/tentaShiratori/my-os/pull/20)）
+- 第 10 章: 枠付きウィンドウ、部分的な再描画、裏画面、マウスでのドラッグ — [差分](https://github.com/tentaShiratori/my-os/compare/0dcb39456d765044a1b257774663ad09f0fdee47...ac4c864f78350c729fd871bfe8c9c24fd16b5513?diff=split)（[PR #21](https://github.com/tentaShiratori/my-os/pull/21)）
+- 第 11 章: Local APIC タイマ、論理タイマ、UEFI から渡す ACPI の RSDP — [差分](https://github.com/tentaShiratori/my-os/compare/ch10...ch11?diff=split)（[PR #22](https://github.com/tentaShiratori/my-os/pull/22)）
+- 第 12 章: PM タイマによる周波数測定、USB キーボード、テキストボックス — [差分](https://github.com/tentaShiratori/my-os/compare/ch11...ch12?diff=split)（[PR #24](https://github.com/tentaShiratori/my-os/pull/24)）
+- 第 13 章: コンテキストの保存と復元、20 ミリ秒ごとのタスク切り替え — [差分](https://github.com/tentaShiratori/my-os/compare/ch12...ch13?diff=split)（[PR #25](https://github.com/tentaShiratori/my-os/pull/25)）
+- 第 14 章: タスクの睡眠と起床、タスクごとの待ち行列、優先度 — [差分](https://github.com/tentaShiratori/my-os/compare/ch13...ch14?diff=split)（[PR #26](https://github.com/tentaShiratori/my-os/pull/26)）
+- 第 15 章: 窓の操作をメインへ集める、アクティブな窓、ターミナル窓 — [差分](https://github.com/tentaShiratori/my-os/compare/ch14...ch15?diff=split)（[PR #27](https://github.com/tentaShiratori/my-os/pull/27)）
+- 第 16 章: ターミナルへの文字入力、echo / clear / lspci、コマンド履歴 — [差分](https://github.com/tentaShiratori/my-os/compare/ch15...ch16?diff=split)（[PR #28](https://github.com/tentaShiratori/my-os/pull/28)）
+- 第 17 章: FAT32 の起動ディスク、ボリュームの読み込み、ls — [差分](https://github.com/tentaShiratori/my-os/compare/ch16...ch17?diff=split)（[PR #29](https://github.com/tentaShiratori/my-os/pull/29)）
+- 第 18 章: クラスタの鎖をたどるファイル読み込み、cat、Rust のアプリ onlyhlt と rpn — [差分](https://github.com/tentaShiratori/my-os/compare/ch17...ch18?diff=split)（[PR #30](https://github.com/tentaShiratori/my-os/pull/30)）
+- 第 19 章: アプリを高い仮想アドレスへ置くページング — [差分](https://github.com/tentaShiratori/my-os/compare/ch18...ch19?diff=split)（[PR #31](https://github.com/tentaShiratori/my-os/pull/31)）
+- 第 20 章: リング3、TSS、例外の表示、システムコールによるログ — [差分](https://github.com/tentaShiratori/my-os/compare/ch19...ch20?diff=split)（[PR #32](https://github.com/tentaShiratori/my-os/pull/32)）
+- 第 21 章: タイマの IST、文字表示と終了のシステムコール、アプリの窓 — [差分](https://github.com/tentaShiratori/my-os/compare/ch20...ch21?diff=split)（[PR #33](https://github.com/tentaShiratori/my-os/pull/33)）
+- 第 22 章: 矩形と線、再描画の省略、窓を閉じる操作、Ctrl-Q — [差分](https://github.com/tentaShiratori/my-os/compare/ch21...ch22?diff=split)（[PR #35](https://github.com/tentaShiratori/my-os/pull/35)）
+- 第 23 章: マウスとキーの出来事、アプリ用タイマ、eye / paint / timer / cube / blocks — [差分](https://github.com/tentaShiratori/my-os/compare/ch22...ch23?diff=split)（[PR #36](https://github.com/tentaShiratori/my-os/pull/36)）
+- 第 24 章: F2 でターミナルを増やす、タスクごとのページテーブル、noterm、アプリ例外の終了 — [差分](https://github.com/tentaShiratori/my-os/compare/ch23...ch24?diff=split)（[PR #37](https://github.com/tentaShiratori/my-os/pull/37)）
+- 第 25 章: ディレクトリのパス、アプリの `/apps` 配置、ファイル記述子での読み込み、readfile と grep — [差分](https://github.com/tentaShiratori/my-os/compare/ch24...ch25?diff=split)（[PR #38](https://github.com/tentaShiratori/my-os/pull/38)）
+- 第 26 章: 標準入力、Ctrl-D、FAT へのファイル書き込み、cp — [差分](https://github.com/tentaShiratori/my-os/compare/ch25...ch26?diff=split)（[PR #39](https://github.com/tentaShiratori/my-os/pull/39)）
+- 第 27 章: デマンドページング、ファイルのメモリマップ、memstat、コピーオンライト — [差分](https://github.com/tentaShiratori/my-os/compare/ch26...ch27?diff=split)（[PR #40](https://github.com/tentaShiratori/my-os/pull/40)）
+- 第 28 章: UTF-8 の日本語表示、IPA ゴシック、`>` による標準出力のリダイレクト — [差分](https://github.com/tentaShiratori/my-os/compare/ch27...ch28?diff=split)（[PR #41](https://github.com/tentaShiratori/my-os/pull/41)）
+- 第 29 章: 終了コード、パイプ、sort、タスクの終了待ち — [差分](https://github.com/tentaShiratori/my-os/compare/ch28...ch29?diff=split)（[PR #42](https://github.com/tentaShiratori/my-os/pull/42)）
+- 第 30 章: アプリのパス、more、cat の標準入力、閉じるボタン、tview、gview — [差分](https://github.com/tentaShiratori/my-os/compare/ch29...ch30?diff=split)（[PR #43](https://github.com/tentaShiratori/my-os/pull/43)）
+
+手元で見るときは、上のリンクと同じ 2 点を指定します。`A` が比較元、`B` が比較先です。第 11 章以降は `ch10` のようなタグ名でも指定できます。
+
+```text
+git diff A B
+git diff A B --stat
+git difftool -d A B
+```
+
+`git diff A B` は変更の中身、`git diff A B --stat` は変わったファイルの一覧です。たとえば第 11 章なら `git diff ch10 ch11` です。Cursor で横並びに見るときは `git difftool -d A B` を使います。先に次を一度実行しておくと、Cursor が差分ツールになります。
+
+```text
+git config --global diff.tool vscode
+git config --global difftool.vscode.cmd 'cursor --wait --diff "$LOCAL" "$REMOTE"'
+```

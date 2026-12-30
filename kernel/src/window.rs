@@ -208,32 +208,39 @@ const CLOSE_BUTTON: [&str; 14] = [
 ];
 
 /// 枠とタイトルバー、閉じるボタンを描く。
-pub fn draw_window(window: &mut Window, title: &str) {
+/// アクティブならタイトルは青、そうでなければ灰色。
+pub fn draw_window(window: &mut Window, title: &str, active: bool) {
     let width = window.width();
     let height = window.height();
     let frame = rgb(0xc6c6c6);
     let dark = rgb(0x848484);
-    let title_bg = rgb(0x000084);
-    let white = rgb(0xffffff);
-    let black = rgb(0x000000);
 
     window.fill(frame);
     window.draw_rect(0, 0, width, height, dark);
-    window.fill_rect(1, 1, width.saturating_sub(2), 1, white);
-    window.fill_rect(1, 1, 1, height.saturating_sub(2), white);
+    window.fill_rect(1, 1, width.saturating_sub(2), 1, rgb(0xffffff));
+    window.fill_rect(1, 1, 1, height.saturating_sub(2), rgb(0xffffff));
     if width > 2 && height > 2 {
         window.fill_rect(1, height - 2, width - 2, 1, dark);
         window.fill_rect(width - 2, 1, 1, height - 2, dark);
     }
+    draw_title(window, title, active);
+}
 
+/// タイトルバーだけを塗り直す。中の絵は消さない。
+pub fn draw_title(window: &mut Window, title: &str, active: bool) {
+    let width = window.width();
+    let height = window.height();
+    let title_bg = if active {
+        rgb(0x000084)
+    } else {
+        rgb(0x848484)
+    };
     if width > 6 && height > 24 {
         window.fill_rect(3, 3, width - 6, 18, title_bg);
     }
-    window.write_string(8, 4, title, white, None, &font::FONT_UNSCII_16);
-
+    window.write_string(8, 4, title, rgb(0xffffff), None, &font::FONT_UNSCII_16);
     if width >= 22 {
         draw_close_button(window, width - 21, 5);
-        let _ = black;
     }
 }
 

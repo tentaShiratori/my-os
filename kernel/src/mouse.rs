@@ -113,9 +113,12 @@ impl MouseCursor {
                 if self.grabbed.is_none() {
                     // 押した瞬間に、カーソルの下のいちばん手前を探す。
                     if let Some(id) = layers.find_top_at(self.pos.x, self.pos.y, self.layer_id) {
+                        layers.activate_clicked(id, self.layer_id);
                         if layers.layer(id).draggable {
                             self.grabbed = Some(id);
                         }
+                    } else {
+                        layers.deactivate_all();
                     }
                 }
                 if let Some(id) = self.grabbed {

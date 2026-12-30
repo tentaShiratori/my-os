@@ -11,6 +11,10 @@ pub struct Layer {
     pub y: i32,
     /// マウスでつかんで動かせるか。
     pub draggable: bool,
+    /// タイトルバーを持つ窓か。背景やコンソールは持たない。
+    pub titled: bool,
+    pub title: &'static str,
+    pub active: bool,
 }
 
 impl Layer {
@@ -20,7 +24,16 @@ impl Layer {
             x,
             y,
             draggable: false,
+            titled: false,
+            title: "",
+            active: false,
         }
+    }
+
+    pub fn with_title(mut self, title: &'static str) -> Self {
+        self.titled = true;
+        self.title = title;
+        self
     }
 }
 
@@ -84,14 +97,111 @@ impl LayerManager {
     /// 指定した重ね順より下は描き直さない。内容だけ変えたときに使う。
     pub fn draw_id(&self, id: usize) {
         let layer = &self.layers[id];
+        self.draw_id_rect(
+            id,
+            0,
+            0,
+            layer.window.width() as i32,
+            layer.window.height() as i32,
+        );
+    }
+
+    /// 窓の中の矩形だけを描き直す。座標は窓の左上から。
+    pub fn draw_id_rect(&self, id: usize, x: i32, y: i32, width: i32, height: i32) {
+        let layer = &self.layers[id];
         let height_index = self.height_of(id);
-        self.draw_rect_from(
-            height_index,
+        self.draw_rect_from(height_index, layer.x + x, layer.y + y, width, height);
+    }
+
+    /// いま手前にある窓。どれも選ばれていなければ `None`。
+    pub fn active_id(&self) -> Option<usize> {
+        let mut i = 0;
+        while i < self.layers.len() {
+            if self.layers[i].active {
+                return Some(i);
+            }
+            i += 1;
+        }
+        None
+    }
+
+    /// クリックした窓をアクティブにし、マウスのすぐ下へ上げる。
+    /// 背景やコンソールなら、全部の窓を非アクティブにする。
+    pub fn activate_clicked(&mut self, id: usize, mouse_id: usize) {
+        if !self.layers[id].titled {
+            self.deactivate_all();
+            return;
+        }
+        let previous = self.active_id();
+        if previous != Some(id) {
+            self.deactivate_all();
+            self.layers[id].active = true;
+            let title = self.layers[id].title;
+            crate::window::draw_title(&mut self.layers[id].window, title, true);
+        }
+        self.raise_below(id, mouse_id);
+        let layer = &self.layers[id];
+        self.draw_rect(
             layer.x,
             layer.y,
             layer.window.width() as i32,
             layer.window.height() as i32,
         );
+        if let Some(prev) = previous {
+            if prev != id {
+                let layer = &self.layers[prev];
+                self.draw_rect(
+                    layer.x,
+                    layer.y,
+                    layer.window.width() as i32,
+                    layer.window.height() as i32,
+                );
+            }
+        }
+    }
+
+    pub fn deactivate_all(&mut self) {
+        let mut i = 0;
+        while i < self.layers.len() {
+            if self.layers[i].active {
+                self.layers[i].active = false;
+                let title = self.layers[i].title;
+                crate::window::draw_title(&mut self.layers[i].window, title, false);
+                let x = self.layers[i].x;
+                let y = self.layers[i].y;
+                let w = self.layers[i].window.width() as i32;
+                let h = self.layers[i].window.height() as i32;
+                self.draw_rect(x, y, w, h);
+            }
+            i += 1;
+        }
+    }
+
+    /// `id` を `below_id` のすぐ下へ移す。マウスより手前にはしない。
+    fn raise_below(&mut self, id: usize, below_id: usize) {
+        let mut from = None;
+        let mut i = 0;
+        while i < self.order.len() {
+            if self.order[i] == id {
+                from = Some(i);
+                break;
+            }
+            i += 1;
+        }
+        let Some(from) = from else {
+            return;
+        };
+        self.order.remove(from);
+        let mut mouse_at = self.order.len();
+        let mut j = 0;
+        while j < self.order.len() {
+            if self.order[j] == below_id {
+                mouse_at = j;
+                break;
+            }
+            j += 1;
+        }
+        self.order.insert(mouse_at, id);
     }
 
     pub fn draw_all(&self) {

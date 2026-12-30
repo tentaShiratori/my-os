@@ -143,6 +143,21 @@ pub fn newly_pressed(prev: &[u8; 8], now: &[u8; 8], out: &mut [u8; 6]) -> usize 
     count
 }
 
+/// 前回は押されていて、今回は離されたキーだけを取り出す。
+pub fn newly_released(prev: &[u8; 8], now: &[u8; 8], out: &mut [u8; 6]) -> usize {
+    let mut count = 0;
+    let mut i = 2;
+    while i < 8 {
+        let key = prev[i];
+        if key != 0 && !contains(now, key) {
+            out[count] = key;
+            count += 1;
+        }
+        i += 1;
+    }
+    count
+}
+
 fn contains(report: &[u8; 8], key: u8) -> bool {
     let mut i = 2;
     while i < 8 {

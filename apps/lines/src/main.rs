@@ -68,12 +68,7 @@ fn rgb(r: i32, g: i32, b: i32) -> u32 {
 }
 
 fn wait_quit() {
-    let mut events = [AppEvent {
-        kind: 0,
-        arg0: 0,
-        arg1: 0,
-        arg2: 0,
-    }; 1];
+    let mut events = [AppEvent::empty(); 1];
     loop {
         if let Ok(count) = syscall::read_event(&mut events) {
             if count > 0 && events[0].kind == syscall::EVENT_QUIT {

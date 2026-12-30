@@ -20,6 +20,7 @@
 //! | 0x80000008 | 0x08 | WinDrawLine | レイヤ, x0, y0, x1, y1, 色 |
 //! | 0x80000009 | 0x09 | CloseWindow | レイヤ |
 //! | 0x8000000a | 0x0a | ReadEvent | イベントの並び, 最大件数 |
+//! | 0x8000000b | 0x0b | CreateTimer | モード, 通知値, ミリ秒 |
 //!
 //! 戻り値は RAX に値、RDX にエラー番号。エラー 0 が成功。
 
@@ -56,12 +57,24 @@ pub const SYS_WIN_LINE: u64 = 0x08;
 pub const SYS_CLOSE_WINDOW: u64 = 0x09;
 /// キーなどの出来事を待つ。
 pub const SYS_READ_EVENT: u64 = 0x0a;
+/// アプリ用のタイマを作る。
+pub const SYS_CREATE_TIMER: u64 = 0x0b;
 
 /// レイヤ番号の上位に立てると、その場では画面へ写さない。
 const LAYER_NO_REDRAW: u64 = 1 << 32;
 /// 終了の出来事。
 const EVENT_QUIT: u64 = 1;
+/// マウスが動いた。
+const EVENT_MOUSE_MOVE: u64 = 2;
+/// マウスのボタンが変わった。
+const EVENT_MOUSE_BUTTON: u64 = 3;
+/// キーが押された、または離された。
+const EVENT_KEY: u64 = 4;
+/// アプリが作ったタイマの期限が来た。
+const EVENT_TIMER: u64 = 5;
 const KEY_Q: u8 = 20;
+/// モードのビット0が1なら、いまから数える。
+const TIMER_RELATIVE: u64 = 1;
 
 const E2BIG: u64 = 7;
 const EBADF: u64 = 9;
@@ -186,6 +199,7 @@ extern "sysv64" fn syscall_handler(
         SYS_WIN_LINE => win_line(arg1, arg2, arg3, arg4, arg5, arg6),
         SYS_CLOSE_WINDOW => close_window(arg1),
         SYS_READ_EVENT => read_event(arg1, arg2),
+        SYS_CREATE_TIMER => create_timer(arg1, arg2, arg3),
         _ => (0, EINVAL),
     };
     unsafe {
@@ -435,13 +449,15 @@ fn close_window(layer: u64) -> (u64, u64) {
     (0, 0)
 }
 
-/// アプリへ渡す出来事。先頭の kind が 1 なら終了。
+/// アプリへ渡す出来事。並びはアプリ側の `AppEvent` と同じ。
 #[repr(C)]
 struct AppEvent {
     kind: u64,
     arg0: u64,
     arg1: u64,
     arg2: u64,
+    arg3: u64,
+    arg4: u64,
 }
 
 fn read_event(buf: u64, cap: u64) -> (u64, u64) {
@@ -451,27 +467,87 @@ fn read_event(buf: u64, cap: u64) -> (u64, u64) {
     if cap == 0 {
         return (0, 0);
     }
-    let mut written = 0u64;
     loop {
-        if let Some((ascii, keycode, modifier)) = crate::mainloop::take_pending_key() {
-            if is_quit(keycode, modifier) && written < cap {
-                write_event(buf, written, EVENT_QUIT);
-                written += 1;
-            }
-            let _ = ascii;
-            if written > 0 {
-                return (written, 0);
+        if let Some((ascii, keycode, modifier, press)) = crate::mainloop::take_pending_key() {
+            if let Some(event) = key_event(ascii, keycode, modifier, press) {
+                write_event(buf, 0, event);
+                return (1, 0);
             }
             continue;
         }
-        match crate::task::receive_message() {
+        let message = if let Some(pending) = crate::mainloop::take_pending_app() {
+            pending
+        } else {
+            crate::task::receive_message()
+        };
+        match message {
             crate::mainloop::Message::Key {
-                keycode, modifier, ..
+                ascii,
+                keycode,
+                modifier,
+                press,
             } => {
-                if is_quit(keycode, modifier) {
-                    write_event(buf, 0, EVENT_QUIT);
+                if let Some(event) = key_event(ascii, keycode, modifier, press) {
+                    write_event(buf, 0, event);
                     return (1, 0);
                 }
+            }
+            crate::mainloop::Message::MouseMove {
+                x,
+                y,
+                dx,
+                dy,
+                buttons,
+            } => {
+                write_event(
+                    buf,
+                    0,
+                    AppEvent {
+                        kind: EVENT_MOUSE_MOVE,
+                        arg0: x as u64,
+                        arg1: y as u64,
+                        arg2: dx as u64,
+                        arg3: dy as u64,
+                        arg4: buttons as u64,
+                    },
+                );
+                return (1, 0);
+            }
+            crate::mainloop::Message::MouseButton {
+                x,
+                y,
+                press,
+                button,
+            } => {
+                write_event(
+                    buf,
+                    0,
+                    AppEvent {
+                        kind: EVENT_MOUSE_BUTTON,
+                        arg0: x as u64,
+                        arg1: y as u64,
+                        arg2: press as u64,
+                        arg3: button as u64,
+                        arg4: 0,
+                    },
+                );
+                return (1, 0);
+            }
+            crate::mainloop::Message::Timer { value } if value < 0 => {
+                // アプリ用タイマは、登録のときに符号を反転してある。
+                write_event(
+                    buf,
+                    0,
+                    AppEvent {
+                        kind: EVENT_TIMER,
+                        arg0: (-value) as u64,
+                        arg1: 0,
+                        arg2: 0,
+                        arg3: 0,
+                        arg4: 0,
+                    },
+                );
+                return (1, 0);
             }
             crate::mainloop::Message::Timer { value }
                 if value == crate::terminal::BLINK =>
@@ -483,18 +559,59 @@ fn read_event(buf: u64, cap: u64) -> (u64, u64) {
     }
 }
 
+fn key_event(ascii: u8, keycode: u8, modifier: u8, press: bool) -> Option<AppEvent> {
+    if press && is_quit(keycode, modifier) {
+        return Some(AppEvent {
+            kind: EVENT_QUIT,
+            arg0: 0,
+            arg1: 0,
+            arg2: 0,
+            arg3: 0,
+            arg4: 0,
+        });
+    }
+    Some(AppEvent {
+        kind: EVENT_KEY,
+        arg0: modifier as u64,
+        arg1: keycode as u64,
+        arg2: ascii as u64,
+        arg3: if press { 1 } else { 0 },
+        arg4: 0,
+    })
+}
+
+/// アプリ用タイマを作る。戻り値は、実際の期限をミリ秒に直した値。
+fn create_timer(mode: u64, value: u64, timeout_ms: u64) -> (u64, u64) {
+    if value == 0 || value > i64::MAX as u64 {
+        return (0, EINVAL);
+    }
+    let freq = 100u64;
+    let mut ticks = timeout_ms * freq / 1000;
+    if ticks == 0 && timeout_ms > 0 {
+        ticks = 1;
+    }
+    let now = crate::timer::tick();
+    let deadline = if mode & TIMER_RELATIVE != 0 {
+        now + ticks
+    } else if ticks < now {
+        now
+    } else {
+        ticks
+    };
+    // アプリへ渡すときは符号を戻す。メイン用の番号とぶつからないようにする。
+    crate::timer::add_timer_for(deadline, -(value as i64), crate::task::current_id());
+    (ticks * 1000 / freq, 0)
+}
+
 fn is_quit(keycode: u8, modifier: u8) -> bool {
     let ctrl = modifier & (crate::keyboard::MOD_LCTRL | crate::keyboard::MOD_RCTRL) != 0;
     keycode == KEY_Q && ctrl
 }
 
-fn write_event(buf: u64, index: u64, kind: u64) {
+fn write_event(buf: u64, index: u64, event: AppEvent) {
     unsafe {
-        let event = (buf as *mut AppEvent).add(index as usize);
-        (*event).kind = kind;
-        (*event).arg0 = 0;
-        (*event).arg1 = 0;
-        (*event).arg2 = 0;
+        let slot = (buf as *mut AppEvent).add(index as usize);
+        *slot = event;
     }
 }
 

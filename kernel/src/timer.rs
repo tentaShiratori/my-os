@@ -22,6 +22,8 @@ const MAX_TIMERS: usize = 32;
 struct Timer {
     timeout: u64,
     value: i64,
+    /// 期限が来たときに知らせるタスク。0 ならメイン。
+    task: u64,
 }
 
 static mut TICK: u64 = 0;
@@ -29,6 +31,7 @@ static mut FREQUENCY: u32 = 0;
 static mut TIMERS: [Timer; MAX_TIMERS] = [Timer {
     timeout: 0,
     value: 0,
+    task: 0,
 }; MAX_TIMERS];
 static mut TIMER_COUNT: usize = 0;
 
@@ -57,7 +60,7 @@ pub fn init() {
         write_mmio(APIC_LVT_TIMER, (1 << 17) | interrupt::TIMER_VECTOR as u32);
         write_mmio(APIC_INITIAL_COUNT, initial);
         TIMER_COUNT = 0;
-        add_timer_raw(u64::MAX, -1);
+        add_timer_raw(u64::MAX, -1, 0);
     }
 }
 
@@ -73,10 +76,15 @@ pub fn tick() -> u64 {
 
 /// 期限 `timeout` になったら `value` をメインへ送る。登録中は割り込みを止める。
 pub fn add_timer(timeout: u64, value: i64) {
+    add_timer_for(timeout, value, 0);
+}
+
+/// 期限が来たら、指定したタスクへ `value` を送る。
+pub fn add_timer_for(timeout: u64, value: i64, task: u64) {
     let enabled = interrupt::enabled();
     interrupt::disable();
     unsafe {
-        add_timer_raw(timeout, value);
+        add_timer_raw(timeout, value, task);
     }
     if enabled {
         interrupt::enable();
@@ -95,13 +103,18 @@ pub fn on_interrupt() {
                 break;
             }
             let value = front.value;
+            let task = front.task;
             remove_front();
-            mainloop::on_timer(value);
+            if task == 0 {
+                mainloop::on_timer(value);
+            } else {
+                mainloop::on_timer_for(task, value);
+            }
         }
     }
 }
 
-unsafe fn add_timer_raw(timeout: u64, value: i64) {
+unsafe fn add_timer_raw(timeout: u64, value: i64, task: u64) {
     if TIMER_COUNT >= MAX_TIMERS {
         return;
     }
@@ -114,7 +127,11 @@ unsafe fn add_timer_raw(timeout: u64, value: i64) {
         TIMERS[i] = TIMERS[i - 1];
         i -= 1;
     }
-    TIMERS[index] = Timer { timeout, value };
+    TIMERS[index] = Timer {
+        timeout,
+        value,
+        task,
+    };
     TIMER_COUNT += 1;
 }
 

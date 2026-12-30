@@ -32,11 +32,25 @@ pub const SYS_WIN_LINE: u64 = 0x8000_0008;
 pub const SYS_CLOSE_WINDOW: u64 = 0x8000_0009;
 /// 出来事を待つ。
 pub const SYS_READ_EVENT: u64 = 0x8000_000a;
+/// アプリ用のタイマを作る。
+pub const SYS_CREATE_TIMER: u64 = 0x8000_000b;
 
 /// この旗をレイヤ番号に足すと、描いたあとすぐには画面へ写さない。
 pub const LAYER_NO_REDRAW: u64 = 1 << 32;
 /// 終了の出来事。
 pub const EVENT_QUIT: u64 = 1;
+/// マウスが動いた。
+pub const EVENT_MOUSE_MOVE: u64 = 2;
+/// マウスのボタンが変わった。
+pub const EVENT_MOUSE_BUTTON: u64 = 3;
+/// キーが押された、または離された。
+pub const EVENT_KEY: u64 = 4;
+/// タイマの期限が来た。
+pub const EVENT_TIMER: u64 = 5;
+/// いまから数えるタイマ。
+pub const TIMER_ONESHOT_REL: u64 = 1;
+/// 起動からの tick で数えるタイマ。
+pub const TIMER_ONESHOT_ABS: u64 = 0;
 
 /// アプリが受け取る出来事。
 #[repr(C)]
@@ -46,6 +60,22 @@ pub struct AppEvent {
     pub arg0: u64,
     pub arg1: u64,
     pub arg2: u64,
+    pub arg3: u64,
+    pub arg4: u64,
+}
+
+impl AppEvent {
+    /// 空の出来事。
+    pub const fn empty() -> Self {
+        Self {
+            kind: 0,
+            arg0: 0,
+            arg1: 0,
+            arg2: 0,
+            arg3: 0,
+            arg4: 0,
+        }
+    }
 }
 
 /// 標準出力のファイル番号。
@@ -252,6 +282,11 @@ pub fn win_draw_line(layer: u64, x0: u64, y0: u64, x1: u64, y1: u64, color: u32)
 /// 窓を閉じる。
 pub fn close_window(layer: u64) -> Result<(), u64> {
     check(syscall(SYS_CLOSE_WINDOW, layer, 0, 0, 0, 0, 0)).map(|_| ())
+}
+
+/// アプリ用タイマを作る。`value` が 0 なら失敗。戻り値は実際のミリ秒。
+pub fn create_timer(mode: u64, value: u64, timeout_ms: u64) -> Result<u64, u64> {
+    check(syscall(SYS_CREATE_TIMER, mode, value, timeout_ms, 0, 0, 0))
 }
 
 /// 出来事を待つ。書けた件数を返す。

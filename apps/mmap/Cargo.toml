@@ -1,0 +1,12 @@
+[package]
+name = "mmap"
+version = "0.1.0"
+edition = "2021"
+description = "ファイルを仮想アドレスへ貼って読むアプリ"
+
+[dependencies]
+syscall = { path = "../syscall" }
+
+[[bin]]
+name = "mmap"
+path = "src/main.rs"

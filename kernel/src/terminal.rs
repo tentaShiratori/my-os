@@ -540,6 +540,10 @@ fn execute_line(line: &[u8; LINE_MAX], len: usize) {
         cat(&line[arg_start..len]);
         return;
     }
+    if cmd == b"memstat" {
+        memstat();
+        return;
+    }
     if cmd == b"noterm" {
         if arg_start < len {
             spawn_noterm(&line[arg_start..len]);
@@ -552,6 +556,23 @@ fn execute_line(line: &[u8; LINE_MAX], len: usize) {
     }
     print_str("no such command: ");
     print_bytes(cmd);
+    newline();
+}
+
+fn memstat() {
+    let used = crate::memory::allocated_frames();
+    let total = crate::memory::total_frames();
+    print_str("Phys used : ");
+    print_u32(used as u32);
+    print_str(" frames (");
+    print_u32((used * 4096 / 1024 / 1024) as u32);
+    print_str(" MiB)");
+    newline();
+    print_str("Phys total: ");
+    print_u32(total as u32);
+    print_str(" frames (");
+    print_u32((total * 4096 / 1024 / 1024) as u32);
+    print_str(" MiB)");
     newline();
 }
 

@@ -52,6 +52,11 @@ pub fn init_identity() {
         }
 
         asm!("mov cr3, {}", in(reg) addr_of!(PML4) as u64, options(nostack, preserves_flags));
+        // WP を立てる。立っていないと、カーネルが読み取り専用ページへ書けてしまう。
+        let mut cr0: u64;
+        asm!("mov {}, cr0", out(reg) cr0, options(nomem, nostack, preserves_flags));
+        cr0 |= 1 << 16;
+        asm!("mov cr0, {}", in(reg) cr0, options(nostack, preserves_flags));
     }
 }
 
@@ -207,7 +212,7 @@ fn map_app_page(virt: u64) -> Result<(), &'static str> {
         }
         let frame = crate::memory::allocate(1)?;
         core::ptr::write_bytes(frame as *mut u8, 0, 4096);
-        if !crate::task::push_app_frame(frame) {
+        if !remember_frame(frame) {
             crate::memory::free(frame, 1);
             return Err("app frames");
         }
@@ -227,7 +232,7 @@ unsafe fn next_table(table: u64, index: usize) -> Result<u64, &'static str> {
     }
     let frame = crate::memory::allocate(1)?;
     core::ptr::write_bytes(frame as *mut u8, 0, 4096);
-    if !crate::task::push_app_frame(frame) {
+    if !remember_frame(frame) {
         crate::memory::free(frame, 1);
         return Err("app frames");
     }
@@ -235,7 +240,130 @@ unsafe fn next_table(table: u64, index: usize) -> Result<u64, &'static str> {
     Ok(frame)
 }
 
+/// テンプレートの読み込み中は、フレームをタスクではなく保管側へ覚える。
+static mut KEEP_TEMPLATE: bool = false;
+static mut TEMPLATE_FRAMES: [u64; APP_FRAME_MAX] = [0; APP_FRAME_MAX];
+static mut TEMPLATE_LEN: usize = 0;
+
+fn remember_frame(frame: u64) -> bool {
+    unsafe {
+        if KEEP_TEMPLATE {
+            if TEMPLATE_LEN >= APP_FRAME_MAX {
+                return false;
+            }
+            TEMPLATE_FRAMES[TEMPLATE_LEN] = frame;
+            TEMPLATE_LEN += 1;
+            true
+        } else {
+            crate::task::push_app_frame(frame)
+        }
+    }
+}
+
+/// これ以降に確保するフレームを、共有用の保管へ回す。
+pub fn begin_template() {
+    unsafe {
+        KEEP_TEMPLATE = true;
+        TEMPLATE_LEN = 0;
+    }
+}
+
+/// 保管をやめ、いまの CR3 をテンプレートとして返す。
+pub fn end_template() -> u64 {
+    unsafe {
+        KEEP_TEMPLATE = false;
+    }
+    current_cr3()
+}
+
+/// 1ページだけ用意する。すでにあれば何もしない。
+pub fn map_one_page(virt: u64) -> Result<(), &'static str> {
+    map_app_page(virt & !0xfff)?;
+    unsafe {
+        asm!("invlpg [{}]", in(reg) (virt & !0xfff), options(nostack, preserves_flags));
+    }
+    Ok(())
+}
+
+/// 読み取り専用で共有しているページを、書き込み用に1枚コピーする。
+pub fn copy_one_page(virt: u64) -> Result<(), &'static str> {
+    let page = virt & !0xfff;
+    let frame = crate::memory::allocate(1)?;
+    unsafe {
+        core::ptr::copy_nonoverlapping(page as *const u8, frame as *mut u8, 4096);
+    }
+    if !crate::task::push_app_frame(frame) {
+        crate::memory::free(frame, 1);
+        return Err("app frames");
+    }
+    set_leaf(page, frame | 0x007)?;
+    unsafe {
+        asm!("invlpg [{}]", in(reg) page, options(nostack, preserves_flags));
+    }
+    Ok(())
+}
+
+fn set_leaf(virt: u64, value: u64) -> Result<(), &'static str> {
+    let pml4 = current_cr3() & !0xfff;
+    let i4 = ((virt >> 39) & 0x1ff) as usize;
+    let i3 = ((virt >> 30) & 0x1ff) as usize;
+    let i2 = ((virt >> 21) & 0x1ff) as usize;
+    let i1 = ((virt >> 12) & 0x1ff) as usize;
+    unsafe {
+        let e4 = *(pml4 as *const u64).add(i4);
+        if e4 & 1 == 0 {
+            return Err("no pml4");
+        }
+        let e3 = *((e4 & !0xfff) as *const u64).add(i3);
+        if e3 & 1 == 0 {
+            return Err("no pdpt");
+        }
+        let e2 = *((e3 & !0xfff) as *const u64).add(i2);
+        if e2 & 1 == 0 {
+            return Err("no pd");
+        }
+        *((e2 & !0xfff) as *mut u64).add(i1) = value;
+    }
+    Ok(())
+}
+
+/// 上位のページテーブルを浅く複製する。末端のページは読み取り専用で共有する。
+pub fn copy_app_maps(dest_pml4: u64, src_pml4: u64) -> Result<(), &'static str> {
+    copy_level(dest_pml4, src_pml4, 4, 256)
+}
+
+fn copy_level(dest: u64, src: u64, level: u8, start: usize) -> Result<(), &'static str> {
+    let mut i = start;
+    while i < 512 {
+        let src_entry = unsafe { *((src as *const u64).add(i)) };
+        if src_entry & 1 != 0 {
+            if level == 1 {
+                // 書き込みビットを落として共有する。
+                unsafe {
+                    *((dest as *mut u64).add(i)) = (src_entry | 0x005) & !0x002;
+                }
+            } else {
+                let frame = crate::memory::allocate(1)?;
+                unsafe {
+                    core::ptr::write_bytes(frame as *mut u8, 0, 4096);
+                }
+                if !crate::task::push_app_frame(frame) {
+                    crate::memory::free(frame, 1);
+                    return Err("app frames");
+                }
+                unsafe {
+                    *((dest as *mut u64).add(i)) = frame | 0x007;
+                }
+                copy_level(frame, src_entry & !0xfff, level - 1, 0)?;
+            }
+        }
+        i += 1;
+    }
+    Ok(())
+}
+
 /// アプリが使ったページと表を外し、フレームを返す。
+/// 共有している読み取り専用ページは、保管側が持ち続けるので返さない。
 pub fn unmap_app() {
     let pml4 = current_cr3() & !0xfff;
     unsafe {

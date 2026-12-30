@@ -1,0 +1,12 @@
+[package]
+name = "more"
+version = "0.1.0"
+edition = "2021"
+description = "ファイルを1画面ずつ表示するアプリ"
+
+[dependencies]
+syscall = { path = "../syscall" }
+
+[[bin]]
+name = "more"
+path = "src/main.rs"

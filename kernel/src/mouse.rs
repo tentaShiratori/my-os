@@ -86,6 +86,8 @@ pub struct MouseCursor {
     grabbed: Option<usize>,
     /// 前回の左ボタン。押した瞬間だけ、つかむ判定をする。
     prev_left: bool,
+    /// 閉じるボタンを押したレイヤ。離したとき、同じボタンの上なら閉じる。
+    close_armed: Option<usize>,
 }
 
 impl MouseCursor {
@@ -95,6 +97,7 @@ impl MouseCursor {
             layer_id,
             grabbed: None,
             prev_left: false,
+            close_armed: None,
         }
     }
 
@@ -123,8 +126,12 @@ impl MouseCursor {
                     layers.activate_clicked(id, self.layer_id);
                     // タイトルバーの上で押したときだけ、窓をつかむ。
                     let layer = layers.layer(id);
+                    let local_x = self.pos.x - layer.x;
                     let local_y = self.pos.y - layer.y;
-                    if layer.draggable && local_y >= 0 && local_y < 24 {
+                    if on_close_button(layer, local_x, local_y) {
+                        // 閉じるボタンの上では、窓をつかまない。
+                        self.close_armed = Some(id);
+                    } else if layer.draggable && local_y >= 0 && local_y < 24 {
                         self.grabbed = Some(id);
                     }
                 } else {
@@ -136,11 +143,40 @@ impl MouseCursor {
                     layers.move_by(id, moved_x, moved_y);
                 }
             } else {
+                if self.prev_left {
+                    if let Some(id) = self.close_armed {
+                        if id < layers.len() {
+                            let layer = layers.layer(id);
+                            let local_x = self.pos.x - layer.x;
+                            let local_y = self.pos.y - layer.y;
+                            if on_close_button(layer, local_x, local_y) {
+                                let dest = crate::terminal::task_for_layer(id);
+                                if dest != 0 {
+                                    crate::task::send_message(
+                                        dest,
+                                        crate::mainloop::Message::WindowClose { layer: id },
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
                 self.grabbed = None;
+                self.close_armed = None;
             }
             self.prev_left = left;
         });
     }
+}
+
+/// タイトルバー右上の閉じるボタンの上か。ボタンは右端から 5 ピクセル内側。
+fn on_close_button(layer: &layer::Layer, local_x: i32, local_y: i32) -> bool {
+    if !layer.titled {
+        return false;
+    }
+    let width = layer.window.width() as i32;
+    let button_x = width - 21;
+    local_x >= button_x && local_x < button_x + 16 && local_y >= 5 && local_y < 19
 }
 
 fn clamp(value: i32, min: i32, max: i32) -> i32 {

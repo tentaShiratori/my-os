@@ -480,7 +480,7 @@ pub fn reset_file_maps() {
     unsafe {
         if let Some(manager) = (*addr_of_mut!(MANAGER)).as_mut() {
             let task = &mut manager.tasks[manager.current];
-            task.file_map_end = 0xffff_ffff_ffff_7000;
+            task.file_map_end = 0xffff_ffff_fffe_f000;
             task.file_map_len = 0;
             task.file_maps = [FileMapping::empty(); 8];
         }

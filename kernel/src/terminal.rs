@@ -269,6 +269,14 @@ pub extern "C" fn task_entry() {
                 }
             }
             Message::WindowActive { active } => set_focused(active),
+            Message::WindowClose { layer } => {
+                if term().windowed && term().layer == layer {
+                    mainloop::request_window(WindowOp::Close { layer });
+                    bind_layer_task(layer, 0);
+                    term().used = false;
+                    task::finish(0);
+                }
+            }
             Message::Key {
                 ascii,
                 keycode,
@@ -618,6 +626,12 @@ fn run_pipe(line: &[u8], len: usize, cut: usize) {
         term().last_exit = 1;
         return;
     };
+    // パイプのあいだ、キーは右側のコマンドへ渡す。
+    let parent_task = task::current_id();
+    let parent_layer = unsafe { TERMS[host].layer };
+    if unsafe { TERMS[host].windowed } {
+        bind_layer_task(parent_layer, child);
+    }
     term().pipe_out = pipe;
     task::set_current_pipes(None, Some(pipe));
     let mut left = [0u8; LINE_MAX];
@@ -631,6 +645,9 @@ fn run_pipe(line: &[u8], len: usize, cut: usize) {
     task::set_current_pipes(None, None);
     crate::pipe::finish_write(pipe);
     let code = task::wait_finish(child);
+    if unsafe { TERMS[host].windowed } {
+        bind_layer_task(parent_layer, parent_task);
+    }
     crate::pipe::release(pipe);
     term().last_exit = code;
 }
@@ -782,9 +799,7 @@ fn memstat() {
 
 fn cat(name: &[u8]) {
     if name.is_empty() {
-        print_err("cat: need a file name");
-        print_err_newline();
-        term().last_exit = 1;
+        cat_stdin();
         return;
     }
     let text = unsafe { core::str::from_utf8_unchecked(name) };
@@ -801,6 +816,43 @@ fn cat(name: &[u8]) {
             print_err_newline();
             term().last_exit = 1;
         }
+    }
+}
+
+/// 標準入力を Ctrl-D まで読み、標準出力へ書く。
+fn cat_stdin() {
+    loop {
+        let message = task::receive_message();
+        let Message::Key {
+            ascii,
+            keycode,
+            modifier,
+            press,
+        } = message
+        else {
+            continue;
+        };
+        if !press {
+            continue;
+        }
+        let ctrl = modifier & (crate::keyboard::MOD_LCTRL | crate::keyboard::MOD_RCTRL) != 0;
+        if ctrl && keycode == 7 {
+            break;
+        }
+        if ascii == b'\n' {
+            if term().redirect_on {
+                print_err_newline();
+            }
+            newline();
+        } else if ascii >= 0x20 && ascii <= 0x7e {
+            if term().redirect_on {
+                print_err_bytes(&[ascii]);
+            }
+            put_char(ascii);
+        }
+    }
+    if !term().redirect_on && screen().cursor_x != 0 {
+        newline();
     }
 }
 

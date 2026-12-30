@@ -12,9 +12,9 @@ use core::arch::naked_asm;
 
 const PT_LOAD: u32 = 1;
 const APP_BASE: u64 = 0xffff_8000_0000_0000;
-/// アプリのスタック。32KiB。ファイルマップはこの下へ伸びる。
-const STACK_PAGE: u64 = 0xffff_ffff_ffff_7000;
-const STACK_BYTES: u64 = 8 * 0x1000;
+/// アプリのスタック。64KiB。ファイルマップはこの下へ伸びる。
+const STACK_PAGE: u64 = 0xffff_ffff_fffe_f000;
+const STACK_BYTES: u64 = 16 * 0x1000;
 /// 引数のページ。ポインタの並びと文字列を置く。
 const ARG_PAGE: u64 = 0xffff_ffff_ffff_f000;
 /// スタックの先頭。最初の push で STACK_PAGE の末尾へ書く。
@@ -44,11 +44,8 @@ pub fn run(name: &str, args: &[&str]) -> Option<i32> {
     Some(ret)
 }
 
-/// 指定のパスを探す。`/` が無い名前は、`/apps` の中も探す。
+/// 指定のパスを探す。`/` が無い名前は、`/apps` の中だけを探す。
 fn load_app(name: &str) -> Option<alloc::vec::Vec<u8>> {
-    if let Some(file) = fat::read_file(name) {
-        return Some(file);
-    }
     let bytes = name.as_bytes();
     let mut has_slash = false;
     let mut i = 0;
@@ -60,7 +57,7 @@ fn load_app(name: &str) -> Option<alloc::vec::Vec<u8>> {
         i += 1;
     }
     if has_slash {
-        return None;
+        return fat::read_file(name);
     }
     let mut path = [0u8; 32];
     let prefix = b"/apps/";

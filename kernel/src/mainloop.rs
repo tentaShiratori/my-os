@@ -56,6 +56,8 @@ pub enum Message {
     },
     /// ターミナルの窓が選ばれたか。`active` が false なら点滅を止める。
     WindowActive { active: bool },
+    /// 閉じるボタンが押されて離された。
+    WindowClose { layer: usize },
     /// ほかのタスクからの、窓の操作依頼。
     WindowOp { from: u64, op: WindowOp },
     /// メインが依頼を終えた印。

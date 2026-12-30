@@ -191,6 +191,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "gview"
+version = "0.1.0"
+dependencies = [
+ "syscall",
+]
+
+[[package]]
 name = "iana-time-zone"
 version = "0.1.65"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -269,6 +276,13 @@ checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 
 [[package]]
 name = "mmap"
+version = "0.1.0"
+dependencies = [
+ "syscall",
+]
+
+[[package]]
+name = "more"
 version = "0.1.0"
 dependencies = [
  "syscall",
@@ -422,6 +436,13 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d2df906b07856748fa3f6e0ad0cbaa047052d4a7dd609e231c4f72cee8c36f31"
 dependencies = [
  "core_maths",
+]
+
+[[package]]
+name = "tview"
+version = "0.1.0"
+dependencies = [
+ "syscall",
 ]
 
 [[package]]

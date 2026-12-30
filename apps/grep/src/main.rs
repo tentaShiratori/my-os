@@ -1,6 +1,7 @@
 //! ファイルを1行ずつ読み、パターンに合う行だけを出す。
 //!
 //! 例: `grep 3FE.D000 /memmap`
+//! ファイル名が無ければ、標準入力を読む。Ctrl-D で終わる。
 //! `.` はどの1文字にも当たる。ほかの文字はそのまま比べる。
 
 #![no_std]
@@ -13,18 +14,22 @@ const LINE_MAX: usize = 128;
 /// アプリの入口。
 #[no_mangle]
 pub extern "sysv64" fn _start(argc: i32, argv: *const *const u8) -> ! {
-    if argc < 3 {
-        printf(format_args!("usage: grep <pattern> <file>\n"));
+    if argc < 2 {
+        printf(format_args!("usage: grep <pattern> [file]\n"));
         syscall::exit(1);
     }
     let pattern = unsafe { syscall::arg_bytes(*argv.add(1)) };
-    let path = unsafe { *argv.add(2) };
-    let fd = match syscall::open(path, 0) {
-        Ok(fd) => fd,
-        Err(_) => {
-            printf(format_args!("grep: cannot open\n"));
-            syscall::exit(1);
+    let fd = if argc >= 3 {
+        let path = unsafe { *argv.add(2) };
+        match syscall::open(path, 0) {
+            Ok(fd) => fd,
+            Err(_) => {
+                printf(format_args!("grep: cannot open\n"));
+                syscall::exit(1);
+            }
         }
+    } else {
+        syscall::FD_STDIN
     };
 
     let mut line = [0u8; LINE_MAX];

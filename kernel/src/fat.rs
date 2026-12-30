@@ -1,7 +1,8 @@
-//! FAT32 の読み取り。起動時に渡されたディスクの先頭を、自分で解釈する。
+//! FAT32 の読み書き。起動時に渡されたディスクの先頭を、自分で解釈する。
 //!
 //! FAT の各要素が、次のクラスタ番号を指す。0x0ffffff8 以上は終わり。
 //! 長い名前のエントリは飛ばし、短い名前だけを使う。
+//! 書き込みはメモリ上のイメージだけを変え、ディスクへは戻さない。
 
 use alloc::vec::Vec;
 use common::VolumeImage;
@@ -32,13 +33,34 @@ impl EntryInfo {
 }
 
 struct Fat {
-    image: &'static [u8],
+    image: &'static mut [u8],
     bytes_per_sector: usize,
     sectors_per_cluster: usize,
     reserved_sectors: usize,
     fat_count: usize,
     fat_sectors: usize,
     root_cluster: u32,
+}
+
+/// ディレクトリエントリの、イメージ内の位置。書き込みのときに中身を更新する。
+#[derive(Clone, Copy)]
+pub struct FileLoc {
+    pub entry_offset: usize,
+    pub cluster: u32,
+    pub size: u32,
+}
+
+/// ファイルを作れなかった理由。
+#[derive(Clone, Copy)]
+pub enum CreateError {
+    /// パスの途中がファイルだった。
+    IsDirectory,
+    /// 親ディレクトリが無い。
+    NoSuchEntry,
+    /// 空きクラスタが無い。
+    NoSpace,
+    /// 短い名前に収まらない。
+    BadName,
 }
 
 static mut FAT: Option<Fat> = None;
@@ -48,7 +70,8 @@ pub fn init(volume: &VolumeImage) -> Result<(), &'static str> {
     if volume.data.is_null() || volume.bytes < 512 {
         return Err("volume image is empty");
     }
-    let image = unsafe { core::slice::from_raw_parts(volume.data, volume.bytes) };
+    // ブートローダが確保したバッファなので、カーネルは書き換えてよい。
+    let image = unsafe { core::slice::from_raw_parts_mut(volume.data as *mut u8, volume.bytes) };
     let bytes_per_sector = read_u16(image, 11) as usize;
     let sectors_per_cluster = image[13] as usize;
     let reserved_sectors = read_u16(image, 14) as usize;
@@ -158,6 +181,46 @@ pub fn read_file(path: &str) -> Option<Vec<u8>> {
     }
     let fat = unsafe { (*addr_of_mut!(FAT)).as_ref() }?;
     Some(fat.read_chain(entry.cluster, entry.size as usize))
+}
+
+/// パスのファイルを探す。見つかれば、エントリの位置とクラスタと大きさを返す。
+pub fn locate(path: &str) -> Option<(FileLoc, bool, bool)> {
+    let fat = unsafe { (*addr_of_mut!(FAT)).as_ref() }?;
+    fat.locate(path)
+}
+
+/// ディレクトリエントリから、いまの先頭クラスタと大きさを読む。
+pub fn file_meta(entry_offset: usize) -> Option<(u32, u32)> {
+    let fat = unsafe { (*addr_of_mut!(FAT)).as_ref() }?;
+    if entry_offset + 32 > fat.image.len() {
+        return None;
+    }
+    let entry = &fat.image[entry_offset..entry_offset + 32];
+    Some((cluster_of(entry), read_u32(entry, 28)))
+}
+
+/// 空のファイルを作る。すでにあれば、その位置を返す。
+pub fn create_file(path: &str) -> Result<FileLoc, CreateError> {
+    let Some(fat) = (unsafe { (*addr_of_mut!(FAT)).as_mut() }) else {
+        return Err(CreateError::NoSuchEntry);
+    };
+    fat.create_file(path)
+}
+
+/// ファイルの大きさを 0 にする。クラスタの鎖は残し、次の書き込みで上書きする。
+pub fn truncate(entry_offset: usize) -> bool {
+    let Some(fat) = (unsafe { (*addr_of_mut!(FAT)).as_mut() }) else {
+        return false;
+    };
+    fat.set_size(entry_offset, 0)
+}
+
+/// ファイルの `offset` から `data` を書く。書けた長さを返す。足りなければクラスタを足す。
+pub fn write_at(entry_offset: usize, offset: u32, data: &[u8]) -> usize {
+    let Some(fat) = (unsafe { (*addr_of_mut!(FAT)).as_mut() }) else {
+        return 0;
+    };
+    fat.write_at(entry_offset, offset, data)
 }
 
 /// ファイルの `offset` から、最大 `out.len()` バイト読む。読めた長さを返す。
@@ -284,6 +347,349 @@ impl Fat {
         }
     }
 
+    fn locate(&self, path: &str) -> Option<(FileLoc, bool, bool)> {
+        let bytes = path.as_bytes();
+        let mut i = 0usize;
+        if i < bytes.len() && bytes[i] == b'/' {
+            i += 1;
+        }
+        let mut dir = root_cluster();
+        if i >= bytes.len() {
+            return Some((
+                FileLoc {
+                    entry_offset: 0,
+                    cluster: dir,
+                    size: 0,
+                },
+                path.starts_with('/'),
+                true,
+            ));
+        }
+        loop {
+            let start = i;
+            while i < bytes.len() && bytes[i] != b'/' {
+                i += 1;
+            }
+            let element = &path[start..i];
+            let post_slash = i < bytes.len() && bytes[i] == b'/';
+            if post_slash {
+                i += 1;
+            }
+            if element.is_empty() {
+                return None;
+            }
+            let (found, offset) = self.find_in_dir_loc(dir, element)?;
+            if i >= bytes.len() {
+                return Some((
+                    FileLoc {
+                        entry_offset: offset,
+                        cluster: found.cluster,
+                        size: found.size,
+                    },
+                    post_slash,
+                    found.is_dir(),
+                ));
+            }
+            if !found.is_dir() {
+                return None;
+            }
+            dir = found.cluster;
+        }
+    }
+
+    fn find_in_dir_loc(&self, cluster: u32, name: &str) -> Option<(EntryInfo, usize)> {
+        let want = to_short_name(name)?;
+        let mut found = None;
+        self.for_each_entry_loc(cluster, |entry, offset| {
+            if entry[0] == 0xe5 || entry[11] == ATTR_LONG_NAME {
+                return true;
+            }
+            if entry[..11] == want {
+                if let Some(info) = entry_info(entry) {
+                    found = Some((info, offset));
+                }
+                return false;
+            }
+            true
+        });
+        found
+    }
+
+    fn for_each_entry_loc(&self, start_cluster: u32, mut f: impl FnMut(&[u8], usize) -> bool) {
+        let mut cluster = if start_cluster < 2 {
+            2
+        } else {
+            start_cluster
+        };
+        let bytes = self.cluster_bytes();
+        loop {
+            let start = self.cluster_offset(cluster);
+            if start + bytes > self.image.len() {
+                return;
+            }
+            let mut offset = 0;
+            while offset + 32 <= bytes {
+                let at = start + offset;
+                let entry = &self.image[at..at + 32];
+                if entry[0] == 0x00 {
+                    return;
+                }
+                if !f(entry, at) {
+                    return;
+                }
+                offset += 32;
+            }
+            let next = self.next_cluster(cluster);
+            if next >= 0x0fff_fff8 || next < 2 {
+                return;
+            }
+            cluster = next;
+        }
+    }
+
+    fn create_file(&mut self, path: &str) -> Result<FileLoc, CreateError> {
+        if let Some((loc, post_slash, is_dir)) = self.locate(path) {
+            if post_slash || is_dir {
+                return Err(CreateError::IsDirectory);
+            }
+            return Ok(loc);
+        }
+        let (parent, name) = split_parent(path).ok_or(CreateError::BadName)?;
+        let parent_cluster = if parent.is_empty() || parent == "/" {
+            root_cluster()
+        } else {
+            let Some((loc, post_slash, is_dir)) = self.locate(parent) else {
+                return Err(CreateError::NoSuchEntry);
+            };
+            if post_slash && !is_dir {
+                return Err(CreateError::NoSuchEntry);
+            }
+            if !is_dir {
+                return Err(CreateError::IsDirectory);
+            }
+            loc.cluster
+        };
+        let short = to_short_name(name).ok_or(CreateError::BadName)?;
+        let offset = self.allocate_entry(parent_cluster)?;
+        let entry = &mut self.image[offset..offset + 32];
+        let mut i = 0;
+        while i < 32 {
+            entry[i] = 0;
+            i += 1;
+        }
+        entry[..11].copy_from_slice(&short);
+        entry[11] = 0x20;
+        Ok(FileLoc {
+            entry_offset: offset,
+            cluster: 0,
+            size: 0,
+        })
+    }
+
+    fn allocate_entry(&mut self, dir_cluster: u32) -> Result<usize, CreateError> {
+        let mut cluster = if dir_cluster < 2 { 2 } else { dir_cluster };
+        let bytes = self.cluster_bytes();
+        loop {
+            let start = self.cluster_offset(cluster);
+            if start + bytes > self.image.len() {
+                return Err(CreateError::NoSpace);
+            }
+            let mut offset = 0;
+            while offset + 32 <= bytes {
+                let at = start + offset;
+                let first = self.image[at];
+                if first == 0x00 || first == 0xe5 {
+                    // 終端の 0 を使ったら、次の枠を新しい終端にする。
+                    if first == 0x00 && offset + 64 <= bytes {
+                        self.image[at + 32] = 0;
+                    }
+                    return Ok(at);
+                }
+                offset += 32;
+            }
+            let next = self.next_cluster(cluster);
+            if next >= 0x0fff_fff8 || next < 2 {
+                break;
+            }
+            cluster = next;
+        }
+        let new_cluster = self.extend_cluster(cluster, 1)?;
+        let start = self.cluster_offset(new_cluster);
+        if start + bytes > self.image.len() {
+            return Err(CreateError::NoSpace);
+        }
+        let mut i = 0;
+        while i < bytes {
+            self.image[start + i] = 0;
+            i += 1;
+        }
+        Ok(start)
+    }
+
+    fn write_at(&mut self, entry_offset: usize, offset: u32, data: &[u8]) -> usize {
+        if data.is_empty() || entry_offset + 32 > self.image.len() {
+            return 0;
+        }
+        let mut first = cluster_of(&self.image[entry_offset..entry_offset + 32]);
+        let cluster_bytes = self.cluster_bytes();
+        let need = offset as usize + data.len();
+        let need_clusters = (need + cluster_bytes - 1) / cluster_bytes;
+        if first < 2 {
+            match self.allocate_chain(need_clusters.max(1)) {
+                Ok(cluster) => {
+                    first = cluster;
+                    self.set_cluster(entry_offset, first);
+                }
+                Err(_) => return 0,
+            }
+        } else {
+            let have = self.chain_len(first);
+            if have < need_clusters {
+                if self.extend_cluster(first, need_clusters - have).is_err() {
+                    return 0;
+                }
+            }
+        }
+        let mut cluster = first;
+        let mut skip = offset as usize;
+        while skip >= cluster_bytes && cluster >= 2 && cluster < 0x0fff_fff8 {
+            cluster = self.next_cluster(cluster);
+            skip -= cluster_bytes;
+        }
+        let mut written = 0usize;
+        while written < data.len() && cluster >= 2 && cluster < 0x0fff_fff8 {
+            let start = self.cluster_offset(cluster) + skip;
+            let chunk = cluster_bytes - skip;
+            let mut i = 0;
+            while i < chunk && written < data.len() && start + i < self.image.len() {
+                self.image[start + i] = data[written];
+                written += 1;
+                i += 1;
+            }
+            cluster = self.next_cluster(cluster);
+            skip = 0;
+        }
+        let new_size = offset.saturating_add(written as u32);
+        let old_size = read_u32(&self.image[entry_offset..entry_offset + 32], 28);
+        if new_size > old_size {
+            let _ = self.set_size(entry_offset, new_size);
+        }
+        written
+    }
+
+    fn set_size(&mut self, entry_offset: usize, size: u32) -> bool {
+        if entry_offset + 32 > self.image.len() {
+            return false;
+        }
+        let bytes = size.to_le_bytes();
+        self.image[entry_offset + 28] = bytes[0];
+        self.image[entry_offset + 29] = bytes[1];
+        self.image[entry_offset + 30] = bytes[2];
+        self.image[entry_offset + 31] = bytes[3];
+        true
+    }
+
+    fn set_cluster(&mut self, entry_offset: usize, cluster: u32) {
+        if entry_offset + 32 > self.image.len() {
+            return;
+        }
+        let low = (cluster & 0xffff) as u16;
+        let high = ((cluster >> 16) & 0xffff) as u16;
+        let low_bytes = low.to_le_bytes();
+        let high_bytes = high.to_le_bytes();
+        self.image[entry_offset + 26] = low_bytes[0];
+        self.image[entry_offset + 27] = low_bytes[1];
+        self.image[entry_offset + 20] = high_bytes[0];
+        self.image[entry_offset + 21] = high_bytes[1];
+    }
+
+    fn chain_len(&self, mut cluster: u32) -> usize {
+        let mut n = 0usize;
+        while cluster >= 2 && cluster < 0x0fff_fff8 && n < 1_000_000 {
+            n += 1;
+            cluster = self.next_cluster(cluster);
+        }
+        n
+    }
+
+    fn allocate_chain(&mut self, n: usize) -> Result<u32, CreateError> {
+        let first = self.find_free_cluster().ok_or(CreateError::NoSpace)?;
+        self.set_fat_entry(first, 0x0fff_ffff);
+        self.zero_cluster(first);
+        if n > 1 {
+            self.extend_cluster(first, n - 1)?;
+        }
+        Ok(first)
+    }
+
+    fn extend_cluster(&mut self, eoc_cluster: u32, n: usize) -> Result<u32, CreateError> {
+        let mut current = eoc_cluster;
+        while {
+            let next = self.next_cluster(current);
+            next >= 2 && next < 0x0fff_fff8
+        } {
+            current = self.next_cluster(current);
+        }
+        let mut allocated = 0usize;
+        while allocated < n {
+            let free = self.find_free_cluster().ok_or(CreateError::NoSpace)?;
+            self.set_fat_entry(current, free);
+            self.set_fat_entry(free, 0x0fff_ffff);
+            self.zero_cluster(free);
+            current = free;
+            allocated += 1;
+        }
+        Ok(current)
+    }
+
+    fn find_free_cluster(&self) -> Option<u32> {
+        let data_start = self.cluster_offset(2);
+        if self.image.len() <= data_start {
+            return None;
+        }
+        let max = 2 + (self.image.len() - data_start) / self.cluster_bytes();
+        let mut cluster = 2u32;
+        while (cluster as usize) < max {
+            if self.next_cluster(cluster) == 0 {
+                return Some(cluster);
+            }
+            cluster += 1;
+        }
+        None
+    }
+
+    fn set_fat_entry(&mut self, cluster: u32, value: u32) {
+        let fat_start = self.reserved_sectors * self.bytes_per_sector;
+        let fat_bytes = self.fat_sectors * self.bytes_per_sector;
+        let mut copy = 0usize;
+        while copy < self.fat_count {
+            let offset = fat_start + copy * fat_bytes + (cluster as usize) * 4;
+            if offset + 4 <= self.image.len() {
+                let old = read_u32(&self.image, offset);
+                let merged = (old & 0xf000_0000) | (value & 0x0fff_ffff);
+                let bytes = merged.to_le_bytes();
+                self.image[offset] = bytes[0];
+                self.image[offset + 1] = bytes[1];
+                self.image[offset + 2] = bytes[2];
+                self.image[offset + 3] = bytes[3];
+            }
+            copy += 1;
+        }
+    }
+
+    fn zero_cluster(&mut self, cluster: u32) {
+        let start = self.cluster_offset(cluster);
+        let bytes = self.cluster_bytes();
+        if start + bytes > self.image.len() {
+            return;
+        }
+        let mut i = 0;
+        while i < bytes {
+            self.image[start + i] = 0;
+            i += 1;
+        }
+    }
+
     fn read_chain(&self, mut cluster: u32, size: usize) -> Vec<u8> {
         let mut out = Vec::new();
         let bytes = self.cluster_bytes();
@@ -301,6 +707,33 @@ impl Fat {
             cluster = self.next_cluster(cluster);
         }
         out
+    }
+}
+
+/// 最後の `/` より前を親、後ろをファイル名にする。
+fn split_parent(path: &str) -> Option<(&str, &str)> {
+    let bytes = path.as_bytes();
+    if bytes.is_empty() {
+        return None;
+    }
+    let mut slash = None;
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'/' {
+            slash = Some(i);
+        }
+        i += 1;
+    }
+    match slash {
+        Some(at) => {
+            let name = &path[at + 1..];
+            if name.is_empty() {
+                return None;
+            }
+            let parent = if at == 0 { "/" } else { &path[..at] };
+            Some((parent, name))
+        }
+        None => Some(("", path)),
     }
 }
 

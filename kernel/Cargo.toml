@@ -12,3 +12,7 @@ ttf-parser = { version = "0.25", default-features = false, features = ["no-std-f
 [[bin]]
 name = "kernel"
 path = "src/main.rs"
+# no_std の panic ハンドラは、テスト用の std と衝突する。
+# x86_64-unknown-none では test クレート自体が無い。
+test = false
+bench = false

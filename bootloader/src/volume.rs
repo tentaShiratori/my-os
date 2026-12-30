@@ -1,7 +1,7 @@
 //! 起動ディスクの中身を、カーネルへ渡すために読む。
 //!
 //! 先に `\fat_disk` というファイルを探す。無ければ、起動に使ったディスクを
-//! Block I/O で先頭から読む。読む上限は 16MiB。
+//! Block I/O で先頭から読む。読む上限は 32MiB。
 
 use common::VolumeImage;
 use core::ffi::c_void;
@@ -11,7 +11,7 @@ use r_efi::protocols::block_io;
 use r_efi::protocols::file;
 use r_efi::protocols::loaded_image;
 
-const MAX_BYTES: usize = 16 * 1024 * 1024;
+const MAX_BYTES: usize = 32 * 1024 * 1024;
 
 /// ボリュームを読み、AllocatePool したバッファを返す。
 ///

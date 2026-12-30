@@ -78,11 +78,8 @@ impl Window {
         bg: Option<PixelColor>,
         font: &BitmapFont,
     ) {
-        let mut cursor = x;
-        for byte in text.bytes() {
-            font.write_char(self, cursor, y, byte, fg, bg);
-            cursor = cursor.saturating_add(font::FONT_WIDTH);
-        }
+        let _ = font;
+        crate::kanji::write_str(self, x, y, text, fg, bg);
     }
 
     /// 影バッファの1画素を、画面用の4バイトで返す。

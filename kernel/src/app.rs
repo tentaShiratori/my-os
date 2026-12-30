@@ -12,9 +12,9 @@ use core::arch::naked_asm;
 
 const PT_LOAD: u32 = 1;
 const APP_BASE: u64 = 0xffff_8000_0000_0000;
-/// アプリのスタック。1ページ。ファイルマップはこの下へ伸びる。
-const STACK_PAGE: u64 = 0xffff_ffff_ffff_e000;
-const STACK_BYTES: u64 = 0x1000;
+/// アプリのスタック。32KiB。ファイルマップはこの下へ伸びる。
+const STACK_PAGE: u64 = 0xffff_ffff_ffff_7000;
+const STACK_BYTES: u64 = 8 * 0x1000;
 /// 引数のページ。ポインタの並びと文字列を置く。
 const ARG_PAGE: u64 = 0xffff_ffff_ffff_f000;
 /// スタックの先頭。最初の push で STACK_PAGE の末尾へ書く。

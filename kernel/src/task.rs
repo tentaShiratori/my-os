@@ -16,7 +16,7 @@ use core::arch::naked_asm;
 use core::mem::offset_of;
 use core::ptr::addr_of_mut;
 
-const DEFAULT_STACK: usize = 4096;
+const DEFAULT_STACK: usize = 32 * 1024;
 const MAX_TASKS: usize = 16;
 const QUEUE_SIZE: usize = 32;
 const LEVELS: usize = 4;
@@ -97,6 +97,8 @@ pub struct Task {
     messages: ArrayQueue<Message, QUEUE_SIZE>,
     /// CallApp が保存した、OS 側スタック位置へのポインタ。
     os_stack_slot: u64,
+    /// リダイレクト中の標準出力。`usize::MAX` なら端末。
+    redirect_entry: usize,
     /// このタスクのアプリが使っているフレーム。
     app_frames: Vec<u64>,
     /// アプリのファイル記述子。0 は標準入力、1 は標準出力、2 は標準エラー。
@@ -173,6 +175,7 @@ pub fn init() {
             sleeping: false,
             messages: ArrayQueue::new(Message::zero()),
             os_stack_slot: 0,
+            redirect_entry: usize::MAX,
             app_frames: Vec::new(),
             files: [FileDesc::Empty; 11],
             dpaging_begin: 0,
@@ -243,6 +246,7 @@ pub fn new_task(entry: extern "C" fn(), stack_size: usize, level: usize) -> u64 
                     sleeping: true,
                     messages: ArrayQueue::new(Message::zero()),
                     os_stack_slot: 0,
+            redirect_entry: usize::MAX,
                     app_frames: Vec::new(),
                     files: [FileDesc::Empty; 11],
             dpaging_begin: 0,
@@ -285,13 +289,32 @@ pub fn push_app_frame(frame: u64) -> bool {
     }
 }
 
+/// 標準出力のリダイレクト先を覚える。`None` で端末へ戻す。
+pub fn set_redirect(entry: Option<usize>) {
+    unsafe {
+        if let Some(manager) = (*addr_of_mut!(MANAGER)).as_mut() {
+            let current = manager.current;
+            manager.tasks[current].redirect_entry = entry.unwrap_or(usize::MAX);
+        }
+    }
+}
+
 /// アプリ起動時に、標準入出力を端末へつなぐ。
 pub fn open_stdio() {
     unsafe {
         if let Some(manager) = (*addr_of_mut!(MANAGER)).as_mut() {
             let current = manager.current;
             manager.tasks[current].files[0] = FileDesc::Terminal;
-            manager.tasks[current].files[1] = FileDesc::Terminal;
+            let redirect = manager.tasks[current].redirect_entry;
+            if redirect != usize::MAX {
+                manager.tasks[current].files[1] = FileDesc::File {
+                    entry_offset: redirect,
+                    offset: 0,
+                    writable: true,
+                };
+            } else {
+                manager.tasks[current].files[1] = FileDesc::Terminal;
+            }
             manager.tasks[current].files[2] = FileDesc::Terminal;
         }
     }
@@ -391,7 +414,7 @@ pub fn reset_file_maps() {
     unsafe {
         if let Some(manager) = (*addr_of_mut!(MANAGER)).as_mut() {
             let task = &mut manager.tasks[manager.current];
-            task.file_map_end = 0xffff_ffff_ffff_e000;
+            task.file_map_end = 0xffff_ffff_ffff_7000;
             task.file_map_len = 0;
             task.file_maps = [FileMapping::empty(); 8];
         }

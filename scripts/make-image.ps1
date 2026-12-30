@@ -36,4 +36,10 @@ New-Item -ItemType Directory -Force -Path "esp\EFI\BOOT" | Out-Null
 Copy-Item -LiteralPath $bootloader -Destination "esp\EFI\BOOT\BOOTX64.EFI" -Force
 Copy-Item -LiteralPath $kernel -Destination "esp\kernel.elf" -Force
 
+New-Item -ItemType Directory -Force -Path "esp\resource" | Out-Null
+Copy-Item -LiteralPath "resource\nihongo.ttf" -Destination "esp\resource\nihongo.ttf" -Force
+Copy-Item -LiteralPath "resource\IPA_Font_License_Agreement_v1.0.txt" -Destination "esp\resource\IPA_Font_License_Agreement_v1.0.txt" -Force
+Copy-Item -LiteralPath "resource\jpn.txt" -Destination "esp\resource\jpn.txt" -Force
+Copy-Item -LiteralPath "resource\jpn.txt" -Destination "esp\jpn.txt" -Force
+
 Write-Host "起動ディスクを用意しました: esp\EFI\BOOT\BOOTX64.EFI と esp\kernel.elf"

@@ -128,7 +128,9 @@ pub fn table_range() -> (u64, u64) {
 }
 
 /// アプリ用に確保したフレーム。終わったらまとめて返す。
-static mut APP_FRAMES: [u64; 256] = [0; 256];
+/// `large` の 3MiB は約 768 ページなので、余裕を持って 2048 にする。
+const APP_FRAME_MAX: usize = 2048;
+static mut APP_FRAMES: [u64; APP_FRAME_MAX] = [0; APP_FRAME_MAX];
 static mut APP_FRAME_COUNT: usize = 0;
 
 /// 仮想アドレス `virt` から `bytes` バイト分を、4KiB ページで用意する。
@@ -173,7 +175,7 @@ fn map_app_page(virt: u64) -> Result<(), &'static str> {
         }
         let frame = crate::memory::allocate(1)?;
         core::ptr::write_bytes(frame as *mut u8, 0, 4096);
-        if APP_FRAME_COUNT < 256 {
+        if APP_FRAME_COUNT < APP_FRAME_MAX {
             APP_FRAMES[APP_FRAME_COUNT] = frame;
             APP_FRAME_COUNT += 1;
         }
@@ -193,7 +195,7 @@ unsafe fn next_table(table: u64, index: usize) -> Result<u64, &'static str> {
     }
     let frame = crate::memory::allocate(1)?;
     core::ptr::write_bytes(frame as *mut u8, 0, 4096);
-    if APP_FRAME_COUNT < 256 {
+    if APP_FRAME_COUNT < APP_FRAME_MAX {
         APP_FRAMES[APP_FRAME_COUNT] = frame;
         APP_FRAME_COUNT += 1;
     }

@@ -66,6 +66,11 @@ impl LayerManager {
         &mut self.layers[id]
     }
 
+    /// いま持っているレイヤの数。
+    pub fn len(&self) -> usize {
+        self.layers.len()
+    }
+
     pub fn set_draggable(&mut self, id: usize, draggable: bool) {
         self.layers[id].draggable = draggable;
     }
@@ -306,6 +311,19 @@ fn min_i32(a: i32, b: i32) -> i32 {
 }
 
 static mut LAYERS: Option<LayerManager> = None;
+static mut MOUSE_LAYER: usize = 0;
+
+/// マウスカーソルのレイヤ番号を覚える。
+pub fn set_mouse_layer(id: usize) {
+    unsafe {
+        MOUSE_LAYER = id;
+    }
+}
+
+/// マウスカーソルのレイヤ番号。
+pub fn mouse_layer() -> usize {
+    unsafe { MOUSE_LAYER }
+}
 
 pub fn init() {
     unsafe {

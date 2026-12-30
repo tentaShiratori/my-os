@@ -29,7 +29,7 @@ static mut TASK_ID: u64 = 0;
 /// 起動直後の描画では、まだタスクが無いので画面への依頼をしない。
 static mut LIVE: bool = false;
 /// レイヤ番号から、キーを受け取るタスク番号。0 は「送らない」。
-static mut LAYER_TASK: [u64; 16] = [0; 16];
+static mut LAYER_TASK: [u64; 32] = [0; 32];
 
 pub fn set_layer(id: usize) {
     unsafe {
@@ -51,9 +51,23 @@ pub fn layer_id() -> usize {
     unsafe { LAYER_ID }
 }
 
+/// アプリの PutString。いまのターミナルへ書く。
+pub fn write_app(bytes: &[u8]) {
+    let mut i = 0;
+    while i < bytes.len() {
+        let c = bytes[i];
+        if c == b'\n' {
+            newline();
+        } else if c >= 0x20 && c <= 0x7e {
+            put_char(c);
+        }
+        i += 1;
+    }
+}
+
 /// このレイヤがアクティブなとき、キーを渡すタスクを覚える。
 pub fn bind_layer_task(layer: usize, task: u64) {
-    if layer < 16 {
+    if layer < 32 {
         unsafe {
             LAYER_TASK[layer] = task;
         }
@@ -62,7 +76,7 @@ pub fn bind_layer_task(layer: usize, task: u64) {
 
 /// レイヤに対応するタスク。無ければ 0。
 pub fn task_for_layer(layer: usize) -> u64 {
-    if layer < 16 {
+    if layer < 32 {
         unsafe { LAYER_TASK[layer] }
     } else {
         0

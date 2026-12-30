@@ -1,0 +1,12 @@
+[package]
+name = "winhello"
+version = "0.1.0"
+edition = "2021"
+description = "窓を開き、色付きの文字を書くアプリ"
+
+[dependencies]
+syscall = { path = "../syscall" }
+
+[[bin]]
+name = "winhello"
+path = "src/main.rs"

@@ -1,0 +1,223 @@
+//! アプリ共通のシステムコール。
+//!
+//! 本の `syscall.asm` と `newlib_support.c` に相当する。
+//! 番号の上位ビットは、アプリからの呼び出しであることを示す。
+//! 戻り値は `(値, エラー)` の組。エラーが 0 なら成功。
+
+#![no_std]
+
+use core::arch::asm;
+use core::fmt::{self, Write};
+use core::panic::PanicInfo;
+
+/// ログを出す。
+pub const SYS_LOG: u64 = 0x8000_0000;
+/// ターミナルへ文字列を書く。
+pub const SYS_PUT_STRING: u64 = 0x8000_0001;
+/// アプリを終える。
+pub const SYS_EXIT: u64 = 0x8000_0002;
+/// 窓を開く。
+pub const SYS_OPEN_WINDOW: u64 = 0x8000_0003;
+/// 窓へ文字を書く。
+pub const SYS_WIN_WRITE_STRING: u64 = 0x8000_0004;
+
+/// 標準出力のファイル番号。
+pub const FD_STDOUT: u64 = 1;
+
+#[panic_handler]
+fn panic(_info: &PanicInfo) -> ! {
+    exit(1);
+}
+
+/// システムコールを1回呼ぶ。第4引数は `r10` に入れる。
+pub fn syscall(
+    number: u64,
+    arg1: u64,
+    arg2: u64,
+    arg3: u64,
+    arg4: u64,
+    arg5: u64,
+    arg6: u64,
+) -> (u64, u64) {
+    let value: u64;
+    let error: u64;
+    unsafe {
+        asm!(
+            "syscall",
+            inout("rax") number => value,
+            in("rdi") arg1,
+            in("rsi") arg2,
+            // rdx は第3引数であり、戻りではエラー番号になる。
+            inout("rdx") arg3 => error,
+            in("r10") arg4,
+            in("r8") arg5,
+            in("r9") arg6,
+            lateout("rcx") _,
+            lateout("r11") _,
+            options(nostack),
+        );
+    }
+    (value, error)
+}
+
+/// アプリを終え、終了コードを OS へ渡す。
+pub fn exit(code: i32) -> ! {
+    syscall(SYS_EXIT, code as u64, 0, 0, 0, 0, 0);
+    loop {}
+}
+
+/// 末尾 0 の文字列をログへ出す。
+pub fn log_cstr(level: u64, text: *const u8) {
+    syscall(SYS_LOG, level, text as u64, 0, 0, 0, 0);
+}
+
+/// ファイル番号へバイト列を書く。いまは 1 だけがターミナル。
+pub fn put_bytes(fd: u64, bytes: &[u8]) -> Result<u64, u64> {
+    let (value, error) = syscall(
+        SYS_PUT_STRING,
+        fd,
+        bytes.as_ptr() as u64,
+        bytes.len() as u64,
+        0,
+        0,
+        0,
+    );
+    if error == 0 {
+        Ok(value)
+    } else {
+        Err(error)
+    }
+}
+
+/// ターミナルへ文字列を書く。
+pub fn print(text: &str) {
+    let _ = put_bytes(FD_STDOUT, text.as_bytes());
+}
+
+/// 書式付きでターミナルへ書く。`core::fmt` を使う。
+pub fn printf(args: fmt::Arguments) {
+    let mut writer = TermWriter;
+    let _ = writer.write_fmt(args);
+}
+
+struct TermWriter;
+
+impl Write for TermWriter {
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        print(s);
+        Ok(())
+    }
+}
+
+/// `printf` と同じ使い方のマクロ。
+#[macro_export]
+macro_rules! printf {
+    ($($arg:tt)*) => {
+        $crate::printf(format_args!($($arg)*))
+    };
+}
+
+/// 窓を開き、レイヤ番号を返す。
+pub fn open_window(width: u64, height: u64, x: u64, y: u64, title: &str) -> Result<u64, u64> {
+    // タイトルは、呼び出しのあいだこの場所に残す。
+    static mut TITLE: [u8; 32] = [0; 32];
+    let bytes = title.as_bytes();
+    let mut len = bytes.len();
+    if len > 31 {
+        len = 31;
+    }
+    unsafe {
+        let buf = &mut *core::ptr::addr_of_mut!(TITLE);
+        let mut i = 0;
+        while i < len {
+            buf[i] = bytes[i];
+            i += 1;
+        }
+        buf[len] = 0;
+        let (value, error) = syscall(
+            SYS_OPEN_WINDOW,
+            width,
+            height,
+            x,
+            y,
+            buf.as_ptr() as u64,
+            0,
+        );
+        if error == 0 {
+            Ok(value)
+        } else {
+            Err(error)
+        }
+    }
+}
+
+/// 窓の指定位置へ、色付きの文字を書く。色は `0xRRGGBB`。
+pub fn win_write_string(layer: u64, x: u64, y: u64, color: u32, text: &str) -> Result<(), u64> {
+    static mut TEXT: [u8; 128] = [0; 128];
+    let bytes = text.as_bytes();
+    let mut len = bytes.len();
+    if len > 127 {
+        len = 127;
+    }
+    unsafe {
+        let buf = &mut *core::ptr::addr_of_mut!(TEXT);
+        let mut i = 0;
+        while i < len {
+            buf[i] = bytes[i];
+            i += 1;
+        }
+        buf[len] = 0;
+        let (_value, error) = syscall(
+            SYS_WIN_WRITE_STRING,
+            layer,
+            x,
+            y,
+            color as u64,
+            buf.as_ptr() as u64,
+            0,
+        );
+        if error == 0 {
+            Ok(())
+        } else {
+            Err(error)
+        }
+    }
+}
+
+/// 引数の文字列を読む。長すぎるときは途中で切る。
+pub unsafe fn arg_bytes(ptr: *const u8) -> &'static [u8] {
+    if ptr.is_null() {
+        return &[];
+    }
+    let mut len = 0usize;
+    while len < 64 && *ptr.add(len) != 0 {
+        len += 1;
+    }
+    core::slice::from_raw_parts(ptr, len)
+}
+
+/// 10進の整数を読む。失敗したら `None`。
+pub fn parse_i64(text: &[u8]) -> Option<i64> {
+    if text.is_empty() {
+        return None;
+    }
+    let mut i = 0usize;
+    let mut sign = 1i64;
+    if text[0] == b'-' {
+        sign = -1;
+        i = 1;
+        if text.len() == 1 {
+            return None;
+        }
+    }
+    let mut value = 0i64;
+    while i < text.len() {
+        let c = text[i];
+        if c < b'0' || c > b'9' {
+            return None;
+        }
+        value = value.saturating_mul(10).saturating_add((c - b'0') as i64);
+        i += 1;
+    }
+    Some(sign * value)
+}

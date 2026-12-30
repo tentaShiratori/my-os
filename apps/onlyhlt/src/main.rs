@@ -1,20 +1,12 @@
-//! 何もしないで待ち続けるアプリ。
+//! 何もせず、すぐ終わるアプリ。
 //!
-//! リング3では `hlt` が使えない。実行すると一般保護例外になる。
-//! ここでは、ただ繰り返すだけにする。
+//! リング3では `hlt` が使えない。終了システムコールで OS へ戻る。
 
 #![no_std]
 #![no_main]
 
-use core::panic::PanicInfo;
-
-#[panic_handler]
-fn panic(_info: &PanicInfo) -> ! {
-    loop {}
-}
-
-/// アプリの入口。カーネルがここを呼ぶ。
+/// アプリの入口。終了コード 0 で戻る。
 #[no_mangle]
-pub extern "sysv64" fn _start(_argc: i32, _argv: *const *const u8) -> i32 {
-    loop {}
+pub extern "sysv64" fn _start(_argc: i32, _argv: *const *const u8) -> ! {
+    syscall::exit(0);
 }

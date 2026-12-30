@@ -15,6 +15,8 @@ pub struct Layer {
     pub titled: bool,
     pub title: &'static str,
     pub active: bool,
+    /// 閉じたレイヤ。重ね順からは外すが、番号は残す。
+    pub removed: bool,
 }
 
 impl Layer {
@@ -27,6 +29,7 @@ impl Layer {
             titled: false,
             title: "",
             active: false,
+            removed: false,
         }
     }
 
@@ -69,6 +72,28 @@ impl LayerManager {
     /// いま持っているレイヤの数。
     pub fn len(&self) -> usize {
         self.layers.len()
+    }
+
+    /// レイヤを重ね順から外し、その場所を描き直す。
+    pub fn remove(&mut self, id: usize) {
+        if id >= self.layers.len() || self.layers[id].removed {
+            return;
+        }
+        let x = self.layers[id].x;
+        let y = self.layers[id].y;
+        let w = self.layers[id].window.width() as i32;
+        let h = self.layers[id].window.height() as i32;
+        self.layers[id].removed = true;
+        self.layers[id].active = false;
+        let mut i = 0;
+        while i < self.order.len() {
+            if self.order[i] == id {
+                self.order.remove(i);
+                break;
+            }
+            i += 1;
+        }
+        self.draw_rect(x, y, w, h);
     }
 
     pub fn set_draggable(&mut self, id: usize, draggable: bool) {

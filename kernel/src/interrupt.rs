@@ -124,8 +124,9 @@ pub fn init(code_selector: u16) {
         }
         idt[XHCI_VECTOR as usize].set_handler(xhci_handler as *const () as u64, code_selector);
         idt[TIMER_VECTOR as usize].set_handler(timer_handler as *const () as u64, code_selector);
-        // アプリの syscall 中は RSP がアプリ側のままなので、タイマだけ専用スタックを使う。
-        idt[TIMER_VECTOR as usize].ist = crate::tss::IST_TIMER;
+        // syscall の入口は、割り込みを止めたまま OS のスタックへ移る。
+        // そのあとで割り込みを戻すので、タイマはいまのタスクのスタックを使える。
+        // 専用スタックは1本しかなく、切り替えの途中で次のタイマが上書きしてしまう。
         register_exceptions(&mut *idt, code_selector);
 
         let idtr = Idtr {

@@ -14,6 +14,12 @@
 //! | 0x80000002 | 0x02 | Exit | 終了コード |
 //! | 0x80000003 | 0x03 | OpenWindow | 幅, 高さ, x, y, タイトル |
 //! | 0x80000004 | 0x04 | WinWriteString | レイヤ, x, y, 色, 文字列 |
+//! | 0x80000005 | 0x05 | WinFillRectangle | レイヤ, x, y, 幅, 高さ, 色 |
+//! | 0x80000006 | 0x06 | GetCurrentTick | なし。値は tick、エラー側は 1秒あたりの tick 数 |
+//! | 0x80000007 | 0x07 | WinRedraw | レイヤ |
+//! | 0x80000008 | 0x08 | WinDrawLine | レイヤ, x0, y0, x1, y1, 色 |
+//! | 0x80000009 | 0x09 | CloseWindow | レイヤ |
+//! | 0x8000000a | 0x0a | ReadEvent | イベントの並び, 最大件数 |
 //!
 //! 戻り値は RAX に値、RDX にエラー番号。エラー 0 が成功。
 
@@ -38,6 +44,24 @@ pub const SYS_EXIT: u64 = 0x02;
 pub const SYS_OPEN_WINDOW: u64 = 0x03;
 /// 窓へ文字を書く。
 pub const SYS_WIN_WRITE_STRING: u64 = 0x04;
+/// 矩形を塗る。
+pub const SYS_WIN_FILL: u64 = 0x05;
+/// いまの tick。
+pub const SYS_GET_TICK: u64 = 0x06;
+/// 窓を描き直す。
+pub const SYS_WIN_REDRAW: u64 = 0x07;
+/// 線を引く。
+pub const SYS_WIN_LINE: u64 = 0x08;
+/// 窓を閉じる。
+pub const SYS_CLOSE_WINDOW: u64 = 0x09;
+/// キーなどの出来事を待つ。
+pub const SYS_READ_EVENT: u64 = 0x0a;
+
+/// レイヤ番号の上位に立てると、その場では画面へ写さない。
+const LAYER_NO_REDRAW: u64 = 1 << 32;
+/// 終了の出来事。
+const EVENT_QUIT: u64 = 1;
+const KEY_Q: u8 = 20;
 
 const E2BIG: u64 = 7;
 const EBADF: u64 = 9;
@@ -62,7 +86,9 @@ pub fn init() {
         let star = ((0x13u64) << 48) | ((segment::KERNEL_CS as u64) << 32);
         wrmsr(IA32_STAR, star);
         wrmsr(IA32_LSTAR, syscall_entry as *const () as u64);
-        wrmsr(IA32_FMASK, 0);
+        // syscall の直後は割り込みを止める。アプリのスタックの上で
+        // 割り込みが走ると、保存したレジスタや戻り先が壊れることがある。
+        wrmsr(IA32_FMASK, 0x200);
     }
 }
 
@@ -89,12 +115,16 @@ extern "C" fn syscall_entry() {
         "jz 3f",
         "mov rsp, rax",
         "3:",
+        // OS のスタックへ移ったので、割り込みを戻す。
+        "sti",
         "push rbx", // アプリ側の RSP
         "mov r10, [rbx]",
         "push r10", // 番号
         // 保存位置: +0 番号, +8 r10, +16 r9, +24 r8, +32 rdx, +40 rsi, +48 rdi
+        // CallApp が保存した RSP は 8 ずれている。ここまで 3 回積むと 16 の倍数になり、
+        // 第7引数が call 直前の先頭に来る。境界合わせをこの上に足すと、色を読み違える。
         "mov r9, [rbx+16]",
-        "push r9", // 第6引数
+        "push r9", // 第7引数
         "mov r9, [rbx+24]", // 第5引数
         "mov r8, [rbx+8]",  // 第4引数
         "mov rcx, [rbx+32]", // 第3引数
@@ -102,9 +132,8 @@ extern "C" fn syscall_entry() {
         "mov rsi, [rbx+48]", // 第1引数
         "mov rdi, [rbx]",
         "and edi, 0x7fffffff",
-        "sub rsp, 8",
         "call {handler}",
-        "add rsp, 16",
+        "add rsp, 8", // 第7引数
         "mov rdx, [{error}]",
         "pop r10", // 番号
         "pop rbx", // アプリ側の RSP
@@ -126,6 +155,8 @@ extern "C" fn syscall_entry() {
         // RAX は OS のスタック、RDX は終了コード。
         "mov rsp, rax",
         "mov rax, rdx",
+        // syscall 入口で止めた割り込みを戻してから、呼び出し元へ返る。
+        "sti",
         "ret",
         handler = sym syscall_handler,
         error = sym SYSCALL_ERROR,
@@ -140,7 +171,7 @@ extern "sysv64" fn syscall_handler(
     arg3: u64,
     arg4: u64,
     arg5: u64,
-    _arg6: u64,
+    arg6: u64,
 ) -> u64 {
     let (value, error) = match number {
         SYS_LOG => (log_string(arg1, arg2), 0),
@@ -148,6 +179,13 @@ extern "sysv64" fn syscall_handler(
         SYS_EXIT => exit_app(arg1),
         SYS_OPEN_WINDOW => open_window(arg1, arg2, arg3, arg4, arg5),
         SYS_WIN_WRITE_STRING => win_write_string(arg1, arg2, arg3, arg4, arg5),
+        SYS_WIN_FILL => win_fill(arg1, arg2, arg3, arg4, arg5, arg6),
+        // エラー側に、1秒あたりの tick 数を入れる。本と同じ使い方。
+        SYS_GET_TICK => (crate::timer::tick(), 100),
+        SYS_WIN_REDRAW => win_redraw(arg1),
+        SYS_WIN_LINE => win_line(arg1, arg2, arg3, arg4, arg5, arg6),
+        SYS_CLOSE_WINDOW => close_window(arg1),
+        SYS_READ_EVENT => read_event(arg1, arg2),
         _ => (0, EINVAL),
     };
     unsafe {
@@ -282,6 +320,181 @@ fn copy_title(ptr: u64) -> Option<&'static str> {
         TITLE_LEN[slot] = len;
         let text = core::str::from_utf8_unchecked(&TITLES[slot][..len]);
         Some(text)
+    }
+}
+
+fn layer_index(layer: u64) -> usize {
+    (layer & 0xffff_ffff) as usize
+}
+
+fn layer_alive(id: usize) -> bool {
+    let mut alive = false;
+    crate::layer::with_layers(|layers| {
+        alive = id < layers.len() && !layers.layer(id).removed;
+    });
+    alive
+}
+
+fn maybe_redraw(layer: u64) {
+    if layer & LAYER_NO_REDRAW == 0 {
+        let id = layer_index(layer);
+        crate::mainloop::request_window(crate::mainloop::WindowOp::Draw { layer: id });
+    }
+}
+
+fn win_fill(layer: u64, x: u64, y: u64, w: u64, h: u64, color: u64) -> (u64, u64) {
+    let id = layer_index(layer);
+    if !layer_alive(id) {
+        return (0, EBADF);
+    }
+    crate::interrupt::disable();
+    crate::layer::with_layers(|layers| {
+        layers.layer_mut(id).window.fill_rect(
+            x as u32,
+            y as u32,
+            w as u32,
+            h as u32,
+            crate::window::rgb(color as u32),
+        );
+    });
+    crate::interrupt::enable();
+    maybe_redraw(layer);
+    (0, 0)
+}
+
+fn win_redraw(layer: u64) -> (u64, u64) {
+    let id = layer_index(layer);
+    if !layer_alive(id) {
+        return (0, EBADF);
+    }
+    crate::mainloop::request_window(crate::mainloop::WindowOp::Draw { layer: id });
+    (0, 0)
+}
+
+fn win_line(layer: u64, x0: u64, y0: u64, x1: u64, y1: u64, color: u64) -> (u64, u64) {
+    let id = layer_index(layer);
+    if !layer_alive(id) {
+        return (0, EBADF);
+    }
+    crate::interrupt::disable();
+    crate::layer::with_layers(|layers| {
+        draw_line(
+            &mut layers.layer_mut(id).window,
+            x0 as i32,
+            y0 as i32,
+            x1 as i32,
+            y1 as i32,
+            crate::window::rgb(color as u32),
+        );
+    });
+    crate::interrupt::enable();
+    maybe_redraw(layer);
+    (0, 0)
+}
+
+/// 端の点も含めて、1画素ずつ線を引く。
+fn draw_line(
+    window: &mut crate::window::Window,
+    mut x0: i32,
+    mut y0: i32,
+    x1: i32,
+    y1: i32,
+    color: common::PixelColor,
+) {
+    let dx = (x1 - x0).abs();
+    let sx = if x0 < x1 { 1 } else { -1 };
+    let dy = -(y1 - y0).abs();
+    let sy = if y0 < y1 { 1 } else { -1 };
+    let mut err = dx + dy;
+    loop {
+        if x0 >= 0 && y0 >= 0 {
+            window.fill_rect(x0 as u32, y0 as u32, 1, 1, color);
+        }
+        if x0 == x1 && y0 == y1 {
+            break;
+        }
+        let e2 = 2 * err;
+        if e2 >= dy {
+            err += dy;
+            x0 += sx;
+        }
+        if e2 <= dx {
+            err += dx;
+            y0 += sy;
+        }
+    }
+}
+
+fn close_window(layer: u64) -> (u64, u64) {
+    let id = layer_index(layer);
+    if !layer_alive(id) {
+        return (0, EBADF);
+    }
+    crate::terminal::bind_layer_task(id, 0);
+    crate::mainloop::request_window(crate::mainloop::WindowOp::Close { layer: id });
+    (0, 0)
+}
+
+/// アプリへ渡す出来事。先頭の kind が 1 なら終了。
+#[repr(C)]
+struct AppEvent {
+    kind: u64,
+    arg0: u64,
+    arg1: u64,
+    arg2: u64,
+}
+
+fn read_event(buf: u64, cap: u64) -> (u64, u64) {
+    if buf < APP_BASE {
+        return (0, EFAULT);
+    }
+    if cap == 0 {
+        return (0, 0);
+    }
+    let mut written = 0u64;
+    loop {
+        if let Some((ascii, keycode, modifier)) = crate::mainloop::take_pending_key() {
+            if is_quit(keycode, modifier) && written < cap {
+                write_event(buf, written, EVENT_QUIT);
+                written += 1;
+            }
+            let _ = ascii;
+            if written > 0 {
+                return (written, 0);
+            }
+            continue;
+        }
+        match crate::task::receive_message() {
+            crate::mainloop::Message::Key {
+                keycode, modifier, ..
+            } => {
+                if is_quit(keycode, modifier) {
+                    write_event(buf, 0, EVENT_QUIT);
+                    return (1, 0);
+                }
+            }
+            crate::mainloop::Message::Timer { value }
+                if value == crate::terminal::BLINK =>
+            {
+                // アプリの待ちのあいだの点滅は、あとでターミナルが拾う。
+            }
+            _ => {}
+        }
+    }
+}
+
+fn is_quit(keycode: u8, modifier: u8) -> bool {
+    let ctrl = modifier & (crate::keyboard::MOD_LCTRL | crate::keyboard::MOD_RCTRL) != 0;
+    keycode == KEY_Q && ctrl
+}
+
+fn write_event(buf: u64, index: u64, kind: u64) {
+    unsafe {
+        let event = (buf as *mut AppEvent).add(index as usize);
+        (*event).kind = kind;
+        (*event).arg0 = 0;
+        (*event).arg1 = 0;
+        (*event).arg2 = 0;
     }
 }
 

@@ -15,6 +15,8 @@ pub enum WindowOp {
     Draw { layer: usize },
     /// 窓を手前へ出し、選ばれた状態にする。
     Activate { layer: usize },
+    /// 窓を閉じる。
+    Close { layer: usize },
     DrawRect {
         layer: usize,
         x: i32,
@@ -31,7 +33,11 @@ pub enum Message {
     /// 論理タイマの期限が来た。`value` は登録したときに決めた番号。
     Timer { value: i64 },
     /// 新しく押されたキー。`ascii` は文字か後退キー。矢印は `keycode` だけが入る。
-    Key { ascii: u8, keycode: u8 },
+    Key {
+        ascii: u8,
+        keycode: u8,
+        modifier: u8,
+    },
     /// ほかのタスクからの、窓の操作依頼。
     WindowOp { from: u64, op: WindowOp },
     /// メインが依頼を終えた印。
@@ -66,12 +72,13 @@ pub fn on_xhci_interrupt() {
                 while i < count {
                     let ascii = crate::keyboard::to_ascii(keys[i], now[0]);
                     // 矢印は文字にならないので、キーコードも一緒に送る。
-                    if ascii != 0 || keys[i] == 0x51 || keys[i] == 0x52 {
+                    if ascii != 0 || keys[i] == 0x51 || keys[i] == 0x52 || keys[i] == 20 {
                         task::send_message(
                             task::MAIN_TASK,
                             Message::Key {
                                 ascii,
                                 keycode: keys[i],
+                                modifier: now[0],
                             },
                         );
                     }
@@ -97,7 +104,7 @@ pub fn wait_for_message() -> Message {
 /// 返事を待つあいだに届いた点滅。ターミナルのタスクだけが使う。
 static mut PENDING_BLINK: bool = false;
 /// 返事を待つあいだに届いたキー。落とさないように覚えておく。
-static mut PENDING_KEYS: [(u8, u8); 16] = [(0, 0); 16];
+static mut PENDING_KEYS: [(u8, u8, u8); 16] = [(0, 0, 0); 16];
 static mut PENDING_KEY_LEN: usize = 0;
 
 pub fn take_pending_blink() -> bool {
@@ -108,7 +115,7 @@ pub fn take_pending_blink() -> bool {
     }
 }
 
-pub fn take_pending_key() -> Option<(u8, u8)> {
+pub fn take_pending_key() -> Option<(u8, u8, u8)> {
     unsafe {
         if PENDING_KEY_LEN == 0 {
             return None;
@@ -124,10 +131,10 @@ pub fn take_pending_key() -> Option<(u8, u8)> {
     }
 }
 
-fn push_pending_key(ascii: u8, keycode: u8) {
+fn push_pending_key(ascii: u8, keycode: u8, modifier: u8) {
     unsafe {
         if PENDING_KEY_LEN < 16 {
-            PENDING_KEYS[PENDING_KEY_LEN] = (ascii, keycode);
+            PENDING_KEYS[PENDING_KEY_LEN] = (ascii, keycode, modifier);
             PENDING_KEY_LEN += 1;
         }
     }
@@ -143,7 +150,11 @@ pub fn request_window(op: WindowOp) {
             Message::Timer { value } if value == crate::terminal::BLINK => unsafe {
                 PENDING_BLINK = true;
             },
-            Message::Key { ascii, keycode } => push_pending_key(ascii, keycode),
+            Message::Key {
+                ascii,
+                keycode,
+                modifier,
+            } => push_pending_key(ascii, keycode, modifier),
             _ => {}
         }
     }
@@ -157,6 +168,11 @@ pub fn run_window_op(op: WindowOp) {
         WindowOp::Draw { layer } => layers.draw_id(layer),
         WindowOp::Activate { layer } => {
             layers.activate_clicked(layer, crate::layer::mouse_layer());
+        }
+        WindowOp::Close { layer } => {
+            layers.remove(layer);
+            // 閉じた窓のあと、ターミナルへキーが戻るようにする。
+            layers.activate_clicked(crate::terminal::layer_id(), crate::layer::mouse_layer());
         }
         WindowOp::DrawRect {
             layer,

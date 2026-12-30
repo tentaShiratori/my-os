@@ -20,6 +20,33 @@ pub const SYS_EXIT: u64 = 0x8000_0002;
 pub const SYS_OPEN_WINDOW: u64 = 0x8000_0003;
 /// 窓へ文字を書く。
 pub const SYS_WIN_WRITE_STRING: u64 = 0x8000_0004;
+/// 矩形を塗る。
+pub const SYS_WIN_FILL: u64 = 0x8000_0005;
+/// いまの tick。
+pub const SYS_GET_TICK: u64 = 0x8000_0006;
+/// 窓を描き直す。
+pub const SYS_WIN_REDRAW: u64 = 0x8000_0007;
+/// 線を引く。
+pub const SYS_WIN_LINE: u64 = 0x8000_0008;
+/// 窓を閉じる。
+pub const SYS_CLOSE_WINDOW: u64 = 0x8000_0009;
+/// 出来事を待つ。
+pub const SYS_READ_EVENT: u64 = 0x8000_000a;
+
+/// この旗をレイヤ番号に足すと、描いたあとすぐには画面へ写さない。
+pub const LAYER_NO_REDRAW: u64 = 1 << 32;
+/// 終了の出来事。
+pub const EVENT_QUIT: u64 = 1;
+
+/// アプリが受け取る出来事。
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct AppEvent {
+    pub kind: u64,
+    pub arg0: u64,
+    pub arg1: u64,
+    pub arg2: u64,
+}
 
 /// 標準出力のファイル番号。
 pub const FD_STDOUT: u64 = 1;
@@ -182,6 +209,62 @@ pub fn win_write_string(layer: u64, x: u64, y: u64, color: u32, text: &str) -> R
             Err(error)
         }
     }
+}
+
+fn check(value_error: (u64, u64)) -> Result<u64, u64> {
+    if value_error.1 == 0 {
+        Ok(value_error.0)
+    } else {
+        Err(value_error.1)
+    }
+}
+
+/// 窓の矩形を塗る。色は `0xRRGGBB`。
+pub fn win_fill(layer: u64, x: u64, y: u64, w: u64, h: u64, color: u32) -> Result<(), u64> {
+    check(syscall(SYS_WIN_FILL, layer, x, y, w, h, color as u64)).map(|_| ())
+}
+
+/// いまの tick と、1秒あたりの tick 数。
+pub fn get_tick() -> (u64, u64) {
+    let (tick, freq) = syscall(SYS_GET_TICK, 0, 0, 0, 0, 0, 0);
+    (tick, freq)
+}
+
+/// 窓を画面へ写す。
+pub fn win_redraw(layer: u64) -> Result<(), u64> {
+    check(syscall(SYS_WIN_REDRAW, layer, 0, 0, 0, 0, 0)).map(|_| ())
+}
+
+/// 窓に線を引く。
+pub fn win_draw_line(layer: u64, x0: u64, y0: u64, x1: u64, y1: u64, color: u32) -> Result<(), u64> {
+    check(syscall(
+        SYS_WIN_LINE,
+        layer,
+        x0,
+        y0,
+        x1,
+        y1,
+        color as u64,
+    ))
+    .map(|_| ())
+}
+
+/// 窓を閉じる。
+pub fn close_window(layer: u64) -> Result<(), u64> {
+    check(syscall(SYS_CLOSE_WINDOW, layer, 0, 0, 0, 0, 0)).map(|_| ())
+}
+
+/// 出来事を待つ。書けた件数を返す。
+pub fn read_event(events: &mut [AppEvent]) -> Result<u64, u64> {
+    check(syscall(
+        SYS_READ_EVENT,
+        events.as_mut_ptr() as u64,
+        events.len() as u64,
+        0,
+        0,
+        0,
+        0,
+    ))
 }
 
 /// 引数の文字列を読む。長すぎるときは途中で切る。

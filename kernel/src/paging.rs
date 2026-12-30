@@ -112,6 +112,11 @@ unsafe fn alloc_extra() -> *mut PageTable {
     table
 }
 
+/// OS が最初に作ったページテーブル。
+pub fn os_pml4() -> u64 {
+    addr_of!(PML4) as u64
+}
+
 /// いまのページテーブルの番地。タスク切り替えで保存する。
 pub fn current_cr3() -> u64 {
     let value: u64;
@@ -129,9 +134,36 @@ pub fn table_range() -> (u64, u64) {
 
 /// アプリ用に確保したフレーム。終わったらまとめて返す。
 /// `large` の 3MiB は約 768 ページなので、余裕を持って 2048 にする。
-const APP_FRAME_MAX: usize = 2048;
-static mut APP_FRAMES: [u64; APP_FRAME_MAX] = [0; APP_FRAME_MAX];
-static mut APP_FRAME_COUNT: usize = 0;
+pub const APP_FRAME_MAX: usize = 2048;
+
+/// タスクごとのページテーブルを作る。下位 256 個だけ OS 用から写す。
+/// 上位はアプリ専用なので、同じ仮想アドレスでもタスクごとに別の物理ページになる。
+pub fn new_task_pml4() -> Result<u64, &'static str> {
+    let frame = crate::memory::allocate(1)?;
+    unsafe {
+        core::ptr::write_bytes(frame as *mut u8, 0, 4096);
+        let src = addr_of!(PML4) as *const u64;
+        let dst = frame as *mut u64;
+        let mut i = 0;
+        while i < 256 {
+            *dst.add(i) = *src.add(i);
+            i += 1;
+        }
+    }
+    Ok(frame)
+}
+
+/// CR3 を切り替える。
+pub fn load_cr3(pml4: u64) {
+    unsafe {
+        asm!("mov cr3, {}", in(reg) pml4, options(nostack, preserves_flags));
+    }
+}
+
+/// OS 用のページテーブルへ戻す。
+pub fn reset_cr3() {
+    load_cr3(os_pml4());
+}
 
 /// 仮想アドレス `virt` から `bytes` バイト分を、4KiB ページで用意する。
 /// 先に対応を作らないと、高い番地へ書いた時点でページフォルトになる。
@@ -175,9 +207,9 @@ fn map_app_page(virt: u64) -> Result<(), &'static str> {
         }
         let frame = crate::memory::allocate(1)?;
         core::ptr::write_bytes(frame as *mut u8, 0, 4096);
-        if APP_FRAME_COUNT < APP_FRAME_MAX {
-            APP_FRAMES[APP_FRAME_COUNT] = frame;
-            APP_FRAME_COUNT += 1;
+        if !crate::task::push_app_frame(frame) {
+            crate::memory::free(frame, 1);
+            return Err("app frames");
         }
         // present, writable, user。リング3から触れるようにする。
         *entry = frame | 0x007;
@@ -195,9 +227,9 @@ unsafe fn next_table(table: u64, index: usize) -> Result<u64, &'static str> {
     }
     let frame = crate::memory::allocate(1)?;
     core::ptr::write_bytes(frame as *mut u8, 0, 4096);
-    if APP_FRAME_COUNT < APP_FRAME_MAX {
-        APP_FRAMES[APP_FRAME_COUNT] = frame;
-        APP_FRAME_COUNT += 1;
+    if !crate::task::push_app_frame(frame) {
+        crate::memory::free(frame, 1);
+        return Err("app frames");
     }
     *entry = frame | 0x007;
     Ok(frame)
@@ -210,12 +242,7 @@ pub fn unmap_app() {
         // アプリ本体は 256 番、スタックと引数は 511 番。
         *(pml4 as *mut u64).add(256) = 0;
         *(pml4 as *mut u64).add(511) = 0;
-        let mut i = 0;
-        while i < APP_FRAME_COUNT {
-            crate::memory::free(APP_FRAMES[i], 1);
-            i += 1;
-        }
-        APP_FRAME_COUNT = 0;
+        crate::task::free_app_frames();
         core::arch::asm!("mov cr3, {}", in(reg) pml4, options(nostack, preserves_flags));
     }
 }

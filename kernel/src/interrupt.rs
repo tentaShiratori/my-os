@@ -192,6 +192,13 @@ macro_rules! exception_no_error {
                 "mov rsi, 0",
                 "mov rdx, {vector}",
                 "call {handler}",
+                // 戻り値が 0 以外なら、アプリを終えて OS のスタックへ戻る。
+                "test rax, rax",
+                "jz 2f",
+                "mov rsp, rax",
+                "mov eax, 139",
+                "sti",
+                "ret",
                 "2:",
                 "hlt",
                 "jmp 2b",
@@ -211,6 +218,13 @@ macro_rules! exception_with_error {
                 "mov rsi, 1",
                 "mov rdx, {vector}",
                 "call {handler}",
+                // 戻り値が 0 以外なら、アプリを終えて OS のスタックへ戻る。
+                "test rax, rax",
+                "jz 2f",
+                "mov rsp, rax",
+                "mov eax, 139",
+                "sti",
+                "ret",
                 "2:",
                 "hlt",
                 "jmp 2b",
@@ -241,9 +255,17 @@ exception_no_error!(exc19, 19);
 exception_no_error!(exc20, 20);
 
 /// 例外の名前、止まった場所、スタックを画面の右上へ出す。
-extern "sysv64" fn on_exception(frame: u64, has_error: u64, vector: u64) {
+/// アプリ（CS の下位2ビットが 3）なら、戻る先の OS スタックを返す。
+extern "sysv64" fn on_exception(frame: u64, has_error: u64, vector: u64) -> u64 {
     disable();
     let (error, rip, cs, rflags, rsp, ss) = unsafe { read_exception_frame(frame, has_error != 0) };
+    if cs & 3 == 3 {
+        let stack = crate::task::os_stack_top();
+        if stack != 0 {
+            // アプリだけを終わらせる。終了コードは 128 + SIGSEGV。
+            return stack;
+        }
+    }
     let name = exception_name(vector);
     let cr2: u64;
     unsafe {
@@ -268,6 +290,7 @@ extern "sysv64" fn on_exception(frame: u64, has_error: u64, vector: u64) {
     draw_hex_line(x, 28, "CS:RIP", cs, rip);
     draw_hex_line(x, 48, "RFLAGS", rflags, 0);
     draw_hex_line(x, 68, "SS:RSP", ss, rsp);
+    0
 }
 
 unsafe fn read_exception_frame(frame: u64, has_error: bool) -> (u64, u64, u64, u64, u64, u64) {

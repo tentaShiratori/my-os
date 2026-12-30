@@ -61,6 +61,18 @@ impl LayerManager {
         id
     }
 
+    /// マウスより下へ足す。新しく作った窓がカーソルより手前に出ないようにする。
+    pub fn add_below_mouse(&mut self, layer: Layer) -> usize {
+        let id = self.add(layer);
+        let mouse = mouse_layer();
+        if mouse == 0 && self.order.len() == 1 {
+            return id;
+        }
+        // いったん末尾にあるので、マウスのすぐ下へ移す。
+        self.raise_below(id, mouse);
+        id
+    }
+
     pub fn layer(&self, id: usize) -> &Layer {
         &self.layers[id]
     }

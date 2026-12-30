@@ -54,6 +54,8 @@ pub enum Message {
         press: u8,
         button: u8,
     },
+    /// ターミナルの窓が選ばれたか。`active` が false なら点滅を止める。
+    WindowActive { active: bool },
     /// ほかのタスクからの、窓の操作依頼。
     WindowOp { from: u64, op: WindowOp },
     /// メインが依頼を終えた印。
@@ -140,6 +142,17 @@ static mut PENDING_KEY_LEN: usize = 0;
 static mut PENDING_APP: [Message; 16] = [Message::zero(); 16];
 static mut PENDING_APP_LEN: usize = 0;
 
+/// 返事を待つあいだに届いた、窓の選択状態。
+static mut PENDING_FOCUS: Option<bool> = None;
+
+pub fn take_pending_focus() -> Option<bool> {
+    unsafe {
+        let pending = PENDING_FOCUS;
+        PENDING_FOCUS = None;
+        pending
+    }
+}
+
 pub fn take_pending_blink() -> bool {
     unsafe {
         let pending = PENDING_BLINK;
@@ -209,6 +222,9 @@ pub fn request_window(op: WindowOp) {
             Message::Timer { value } if value == crate::terminal::BLINK => unsafe {
                 PENDING_BLINK = true;
             },
+            Message::WindowActive { active } => unsafe {
+                PENDING_FOCUS = Some(active);
+            },
             Message::Key {
                 ascii,
                 keycode,
@@ -239,7 +255,10 @@ pub fn run_window_op(op: WindowOp) {
         WindowOp::Close { layer } => {
             layers.remove(layer);
             // 閉じた窓のあと、ターミナルへキーが戻るようにする。
-            layers.activate_clicked(crate::terminal::layer_id(), crate::layer::mouse_layer());
+            layers.activate_clicked(
+                crate::terminal::current_layer_id(),
+                crate::layer::mouse_layer(),
+            );
         }
         WindowOp::DrawRect {
             layer,

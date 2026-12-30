@@ -273,7 +273,7 @@ fn open_window(width: u64, height: u64, x: u64, y: u64, title: u64) -> (u64, u64
     let mut id = 0usize;
     crate::interrupt::disable();
     crate::layer::with_layers(|layers| {
-        id = layers.add(
+        id = layers.add_below_mouse(
             crate::layer::Layer::new(window, x as i32, y as i32).with_title(title),
         );
         layers.set_draggable(id, true);

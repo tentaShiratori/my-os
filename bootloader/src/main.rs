@@ -84,14 +84,44 @@ unsafe fn boot(
     console.write_ascii("Getting memory map...\r\n");
     let mut memory_map = obtain_memory_map(boot_services)?;
 
+    console.write_ascii("Finding ACPI RSDP...\r\n");
+    let rsdp = find_rsdp(system_table);
+
     console.write_ascii("Exiting boot services...\r\n");
     exit_boot_services(image_handle, boot_services, &mut memory_map)?;
 
     // ここから先はブートサービスも ConOut も使えない。
     // メモリマップのバッファは AllocatePool したまま残し、カーネルへ渡す。
-    let kernel_main: extern "sysv64" fn(*const FrameBufferConfig, *const MemoryMap) -> ! =
+    let kernel_main: extern "sysv64" fn(*const FrameBufferConfig, *const MemoryMap, *const u8) -> ! =
         core::mem::transmute(entry as usize);
-    kernel_main(&frame_buffer, &memory_map);
+    kernel_main(&frame_buffer, &memory_map, rsdp);
+}
+
+/// UEFI の設定テーブルから、ACPI の RSDP を探す。先に 2.0 を見る。
+unsafe fn find_rsdp(system_table: *mut efi::SystemTable) -> *const u8 {
+    let tables = (*system_table).configuration_table;
+    let count = (*system_table).number_of_table_entries;
+    if tables.is_null() {
+        return ptr::null();
+    }
+
+    let mut acpi1: *const u8 = ptr::null();
+    let mut i = 0usize;
+    while i < count {
+        let entry = &*tables.add(i);
+        if guid_eq(&entry.vendor_guid, &efi::ACPI_20_TABLE_GUID) {
+            return entry.vendor_table as *const u8;
+        }
+        if guid_eq(&entry.vendor_guid, &efi::ACPI_10_TABLE_GUID) {
+            acpi1 = entry.vendor_table as *const u8;
+        }
+        i += 1;
+    }
+    acpi1
+}
+
+fn guid_eq(a: &efi::Guid, b: &efi::Guid) -> bool {
+    a.as_bytes() == b.as_bytes()
 }
 
 unsafe fn open_frame_buffer(

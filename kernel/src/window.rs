@@ -134,6 +134,31 @@ impl Window {
         }
     }
 
+    /// 影バッファの矩形を、同じ窓の別の位置へ写す。ターミナルのスクロールに使う。
+    pub fn copy_rect(&mut self, src_x: u32, src_y: u32, dst_x: u32, dst_y: u32, width: u32, height: u32) {
+        if width == 0 || height == 0 {
+            return;
+        }
+        let mut row = 0;
+        while row < height {
+            let sy = src_y + row;
+            let dy = dst_y + row;
+            if sy < self.height && dy < self.height {
+                let mut col = 0;
+                while col < width {
+                    let sx = src_x + col;
+                    let dx = dst_x + col;
+                    if sx < self.width && dx < self.width {
+                        let bytes = self.pixel_bytes(sx, sy);
+                        self.write_bytes(dx, dy, bytes);
+                    }
+                    col += 1;
+                }
+            }
+            row += 1;
+        }
+    }
+
     /// 画素を上へずらす。コンソールの速いスクロールに使う。
     pub fn scroll_up(&mut self, pixels: u32) {
         if pixels == 0 || pixels >= self.height {

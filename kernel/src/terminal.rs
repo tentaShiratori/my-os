@@ -1,9 +1,12 @@
-//! 黒いターミナル窓。専用のタスクが、カーソルの点滅だけを行う。
+//! 黒いターミナル窓。専用のタスクが、文字入力・コマンド・カーソル点滅を行う。
 //!
-//! 文字の入力はまだしない。点滅のたびに、変わった矩形だけをメインへ頼む。
+//! メインのタスクはキーをここへ送り、画面への写しだけを引き受ける。
+//! 内側の左上は、枠を除いた (4, 24)。文字は 8×16。
 
+use crate::font;
 use crate::layer;
 use crate::mainloop::{self, Message, WindowOp};
+use crate::pci;
 use crate::task;
 use crate::window;
 
@@ -16,8 +19,17 @@ pub const ROWS: u32 = 15;
 pub const WIDTH: u32 = 4 + COLS * 8 + 4;
 pub const HEIGHT: u32 = 24 + ROWS * 16 + 4;
 
+const LINE_MAX: usize = 128;
+const HISTORY_MAX: usize = 8;
+const KEY_UP: u8 = 0x52;
+const KEY_DOWN: u8 = 0x51;
+
 static mut LAYER_ID: usize = 0;
 static mut TASK_ID: u64 = 0;
+/// 起動直後の描画では、まだタスクが無いので画面への依頼をしない。
+static mut LIVE: bool = false;
+/// レイヤ番号から、キーを受け取るタスク番号。0 は「送らない」。
+static mut LAYER_TASK: [u64; 16] = [0; 16];
 
 pub fn set_layer(id: usize) {
     unsafe {
@@ -35,62 +47,512 @@ pub fn task_id() -> u64 {
     unsafe { TASK_ID }
 }
 
-fn layer_id() -> usize {
+pub fn layer_id() -> usize {
     unsafe { LAYER_ID }
 }
 
-/// 窓の中を黒く塗り、左上にカーソルを置く。割り込みを止めたまま呼ぶ。
-pub fn draw_initial() {
-    let id = layer_id();
-    layer::with_layers(|layers| {
-        let window = &mut layers.layer_mut(id).window;
-        window.fill_rect(4, 24, COLS * 8, ROWS * 16, window::rgb(0x000000));
-        // カーソルは 7×15。位置は内側の左上。
-        window.fill_rect(4, 24, 7, 15, window::rgb(0xffffff));
-    });
-}
-
-/// ターミナルのタスク。点滅の通知が来るまで眠る。
-pub extern "C" fn task_entry() {
-    let mut cursor_on = true;
-    loop {
-        let blink_now = if mainloop::take_pending_blink() {
-            true
-        } else {
-            matches!(
-                task::receive_message(),
-                Message::Timer { value } if value == BLINK
-            )
-        };
-        if blink_now {
-            cursor_on = !cursor_on;
-            blink(cursor_on);
+/// このレイヤがアクティブなとき、キーを渡すタスクを覚える。
+pub fn bind_layer_task(layer: usize, task: u64) {
+    if layer < 16 {
+        unsafe {
+            LAYER_TASK[layer] = task;
         }
     }
 }
 
-fn blink(cursor_on: bool) {
-    let id = layer_id();
-    let color = if cursor_on {
-        window::rgb(0xffffff)
+/// レイヤに対応するタスク。無ければ 0。
+pub fn task_for_layer(layer: usize) -> u64 {
+    if layer < 16 {
+        unsafe { LAYER_TASK[layer] }
     } else {
-        window::rgb(0x000000)
-    };
-    // 影バッファを書くあいだだけ、切り替えを止める。
+        0
+    }
+}
+
+struct Terminal {
+    cursor_x: u32,
+    cursor_y: u32,
+    cursor_on: bool,
+    line: [u8; LINE_MAX],
+    line_len: usize,
+    history: [[u8; LINE_MAX]; HISTORY_MAX],
+    history_len: [usize; HISTORY_MAX],
+    history_count: usize,
+    /// 0 はいま打っている行。1 以上は履歴をさかのぼっている。
+    history_index: usize,
+    /// 履歴をさかのぼる前の、打ちかけの行。
+    draft: [u8; LINE_MAX],
+    draft_len: usize,
+}
+
+impl Terminal {
+    const fn new() -> Self {
+        Self {
+            cursor_x: 0,
+            cursor_y: 0,
+            cursor_on: true,
+            line: [0; LINE_MAX],
+            line_len: 0,
+            history: [[0; LINE_MAX]; HISTORY_MAX],
+            history_len: [0; HISTORY_MAX],
+            history_count: 0,
+            history_index: 0,
+            draft: [0; LINE_MAX],
+            draft_len: 0,
+        }
+    }
+}
+
+static mut TERM: Terminal = Terminal::new();
+
+fn term() -> &'static mut Terminal {
+    unsafe { &mut *core::ptr::addr_of_mut!(TERM) }
+}
+
+fn inner_x(cx: u32) -> u32 {
+    4 + 8 * cx
+}
+
+fn inner_y(cy: u32) -> u32 {
+    24 + 16 * cy
+}
+
+/// 窓の中を黒く塗り、プロンプトとカーソルを置く。割り込みを止めたまま呼ぶ。
+pub fn draw_initial() {
+    let t = term();
+    t.cursor_x = 0;
+    t.cursor_y = 0;
+    t.cursor_on = true;
+    t.line_len = 0;
+    let id = layer_id();
+    layer::with_layers(|layers| {
+        let window = &mut layers.layer_mut(id).window;
+        window.fill_rect(4, 24, COLS * 8, ROWS * 16, window::rgb(0x000000));
+    });
+    print_prompt();
+    draw_cursor(true);
+}
+
+/// タスクが動き出したあとで呼ぶ。これ以降は、変わった矩形をメインへ頼む。
+pub fn start_live() {
+    unsafe {
+        LIVE = true;
+    }
+}
+
+/// ターミナルのタスク。キーと点滅を受け取る。
+pub extern "C" fn task_entry() {
+    loop {
+        if let Some((ascii, keycode)) = mainloop::take_pending_key() {
+            input_key(ascii, keycode);
+            continue;
+        }
+        if mainloop::take_pending_blink() {
+            blink();
+            continue;
+        }
+        match task::receive_message() {
+            Message::Timer { value } if value == BLINK => blink(),
+            Message::Key { ascii, keycode } => input_key(ascii, keycode),
+            _ => {}
+        }
+    }
+}
+
+fn blink() {
+    let t = term();
+    t.cursor_on = !t.cursor_on;
+    draw_cursor(t.cursor_on);
+    redraw_cursor_cell();
+}
+
+fn input_key(ascii: u8, keycode: u8) {
+    if keycode == KEY_UP {
+        history_up();
+        return;
+    }
+    if keycode == KEY_DOWN {
+        history_down();
+        return;
+    }
+    if ascii == b'\n' {
+        newline_and_execute();
+        return;
+    }
+    if ascii == 0x08 {
+        backspace();
+        return;
+    }
+    if ascii < 0x20 || ascii > 0x7e {
+        return;
+    }
+    let t = term();
+    // 末尾の 0 のために、127 文字まで。
+    if t.line_len + 1 >= LINE_MAX {
+        return;
+    }
+    t.line[t.line_len] = ascii;
+    t.line_len += 1;
+    t.history_index = 0;
+    put_char(ascii);
+}
+
+fn backspace() {
+    let t = term();
+    if t.line_len == 0 {
+        return;
+    }
+    t.line_len -= 1;
+    t.line[t.line_len] = 0;
+    erase_cursor();
+    if t.cursor_x > 0 {
+        t.cursor_x -= 1;
+    } else if t.cursor_y > 0 {
+        t.cursor_y -= 1;
+        t.cursor_x = COLS - 1;
+    }
+    let id = layer_id();
+    let x = inner_x(t.cursor_x);
+    let y = inner_y(t.cursor_y);
     crate::interrupt::disable();
     layer::with_layers(|layers| {
         layers
             .layer_mut(id)
             .window
-            .fill_rect(4, 24, 7, 15, color);
+            .fill_rect(x, y, 8, 16, window::rgb(0x000000));
     });
     crate::interrupt::enable();
-    // 窓全体ではなく、カーソルの矩形だけ描き直してもらう。
+    request_rect(x, y, 8, 16);
+    draw_cursor(true);
+    redraw_cursor_cell();
+}
+
+fn newline_and_execute() {
+    let t = term();
+    erase_cursor();
+    // 打った行を、いったんそのまま残して改行する。
+    newline();
+    let mut command = [0u8; LINE_MAX];
+    let len = t.line_len;
+    let mut i = 0;
+    while i < len {
+        command[i] = t.line[i];
+        i += 1;
+    }
+    if len > 0 {
+        push_history(&command, len);
+    }
+    t.line_len = 0;
+    t.line = [0; LINE_MAX];
+    t.history_index = 0;
+    execute_line(&command, len);
+    print_prompt();
+    draw_cursor(true);
+    redraw_cursor_cell();
+}
+
+fn execute_line(line: &[u8; LINE_MAX], len: usize) {
+    if len == 0 {
+        return;
+    }
+    let mut cmd_end = 0;
+    while cmd_end < len && line[cmd_end] != b' ' {
+        cmd_end += 1;
+    }
+    let mut arg_start = cmd_end;
+    while arg_start < len && line[arg_start] == b' ' {
+        arg_start += 1;
+    }
+    let cmd = &line[..cmd_end];
+    if cmd == b"echo" {
+        if arg_start < len {
+            print_bytes(&line[arg_start..len]);
+        }
+        newline();
+        return;
+    }
+    if cmd == b"clear" {
+        clear();
+        return;
+    }
+    if cmd == b"lspci" {
+        lspci();
+        return;
+    }
+    print_str("no such command: ");
+    print_bytes(cmd);
+    newline();
+}
+
+fn lspci() {
+    for device in pci::devices() {
+        let header = pci::header_type(device);
+        let mut buf = [0u8; 64];
+        let text = format_pci(device, header, &mut buf);
+        print_str(text);
+        newline();
+    }
+}
+
+fn format_pci<'a>(device: &pci::PciDevice, header: u8, buf: &'a mut [u8; 64]) -> &'a str {
+    // 例: 00:03.0 vendor=1b36 head=00 class=0c0330
+    let mut i = 0;
+    i = write_hex8(buf, i, device.bus);
+    buf[i] = b':';
+    i += 1;
+    i = write_hex8(buf, i, device.device);
+    buf[i] = b'.';
+    i += 1;
+    buf[i] = b'0' + device.function;
+    i += 1;
+    i = write_str(buf, i, b" vendor=");
+    i = write_hex16(buf, i, device.vendor_id);
+    i = write_str(buf, i, b" head=");
+    i = write_hex8(buf, i, header);
+    i = write_str(buf, i, b" class=");
+    i = write_hex8(buf, i, ((device.class_code >> 16) & 0xff) as u8);
+    i = write_hex8(buf, i, ((device.class_code >> 8) & 0xff) as u8);
+    i = write_hex8(buf, i, (device.class_code & 0xff) as u8);
+    unsafe { core::str::from_utf8_unchecked(&buf[..i]) }
+}
+
+fn write_str(buf: &mut [u8], mut i: usize, s: &[u8]) -> usize {
+    let mut k = 0;
+    while k < s.len() && i < buf.len() {
+        buf[i] = s[k];
+        i += 1;
+        k += 1;
+    }
+    i
+}
+
+fn write_hex8(buf: &mut [u8], i: usize, value: u8) -> usize {
+    write_hex_digit(buf, i, value >> 4);
+    write_hex_digit(buf, i + 1, value & 0x0f)
+}
+
+fn write_hex16(buf: &mut [u8], i: usize, value: u16) -> usize {
+    let i = write_hex8(buf, i, (value >> 8) as u8);
+    write_hex8(buf, i, (value & 0xff) as u8)
+}
+
+fn write_hex_digit(buf: &mut [u8], i: usize, digit: u8) -> usize {
+    buf[i] = if digit < 10 {
+        b'0' + digit
+    } else {
+        b'a' + (digit - 10)
+    };
+    i + 1
+}
+
+fn clear() {
+    let t = term();
+    t.cursor_x = 0;
+    t.cursor_y = 0;
+    let id = layer_id();
+    crate::interrupt::disable();
+    layer::with_layers(|layers| {
+        layers.layer_mut(id).window.fill_rect(
+            4,
+            24,
+            COLS * 8,
+            ROWS * 16,
+            window::rgb(0x000000),
+        );
+    });
+    crate::interrupt::enable();
+    if unsafe { LIVE } {
+        mainloop::request_window(WindowOp::Draw { layer: id });
+    }
+}
+
+fn print_prompt() {
+    print_str("> ");
+}
+
+fn print_str(text: &str) {
+    print_bytes(text.as_bytes());
+}
+
+fn print_bytes(bytes: &[u8]) {
+    let mut i = 0;
+    while i < bytes.len() {
+        put_char(bytes[i]);
+        i += 1;
+    }
+}
+
+fn put_char(c: u8) {
+    let t = term();
+    erase_cursor();
+    let id = layer_id();
+    let x = inner_x(t.cursor_x);
+    let y = inner_y(t.cursor_y);
+    crate::interrupt::disable();
+    layer::with_layers(|layers| {
+        layers.layer_mut(id).window.write_string(
+            x,
+            y,
+            unsafe { core::str::from_utf8_unchecked(&[c]) },
+            window::rgb(0xffffff),
+            Some(window::rgb(0x000000)),
+            &font::FONT_UNSCII_16,
+        );
+    });
+    crate::interrupt::enable();
+    request_rect(x, y, 8, 16);
+    t.cursor_x += 1;
+    if t.cursor_x >= COLS {
+        t.cursor_x = 0;
+        newline();
+    } else {
+        draw_cursor(true);
+        redraw_cursor_cell();
+    }
+}
+
+fn newline() {
+    let t = term();
+    erase_cursor();
+    t.cursor_x = 0;
+    if t.cursor_y + 1 < ROWS {
+        t.cursor_y += 1;
+    } else {
+        scroll1();
+    }
+    draw_cursor(true);
+    redraw_cursor_cell();
+}
+
+fn scroll1() {
+    let id = layer_id();
+    crate::interrupt::disable();
+    layer::with_layers(|layers| {
+        let window = &mut layers.layer_mut(id).window;
+        // 内側だけを 16 ピクセル上げる。窓全体の scroll_up は使わない。
+        let mut row = 1;
+        while row < ROWS {
+            copy_row(window, row, row - 1);
+            row += 1;
+        }
+        window.fill_rect(4, inner_y(ROWS - 1), COLS * 8, 16, window::rgb(0x000000));
+    });
+    crate::interrupt::enable();
+    if unsafe { LIVE } {
+        mainloop::request_window(WindowOp::Draw { layer: id });
+    }
+}
+
+fn copy_row(window: &mut window::Window, from: u32, to: u32) {
+    window.copy_rect(4, inner_y(from), 4, inner_y(to), COLS * 8, 16);
+}
+
+fn history_up() {
+    let t = term();
+    // size() - 1 は、件数が 0 のとき符号なしで巨大になるので使わない。
+    if t.history_index < t.history_count {
+        if t.history_index == 0 {
+            t.draft = t.line;
+            t.draft_len = t.line_len;
+        }
+        t.history_index += 1;
+        let slot = t.history_index - 1;
+        replace_line(&t.history[slot], t.history_len[slot]);
+    }
+}
+
+fn history_down() {
+    let t = term();
+    if t.history_index == 0 {
+        return;
+    }
+    t.history_index -= 1;
+    if t.history_index == 0 {
+        let draft = t.draft;
+        let len = t.draft_len;
+        replace_line(&draft, len);
+    } else {
+        let slot = t.history_index - 1;
+        let line = t.history[slot];
+        let len = t.history_len[slot];
+        replace_line(&line, len);
+    }
+}
+
+fn replace_line(src: &[u8; LINE_MAX], len: usize) {
+    // いまの入力を消してから、履歴の行を出す。
+    while term().line_len > 0 {
+        backspace();
+    }
+    let t = term();
+    let mut i = 0;
+    while i < len {
+        t.line[i] = src[i];
+        i += 1;
+    }
+    t.line_len = len;
+    print_bytes(&src[..len]);
+}
+
+fn push_history(line: &[u8; LINE_MAX], len: usize) {
+    let t = term();
+    // 先頭が最新。古いものは後ろへずらす。
+    let mut i = HISTORY_MAX - 1;
+    while i > 0 {
+        t.history[i] = t.history[i - 1];
+        t.history_len[i] = t.history_len[i - 1];
+        i -= 1;
+    }
+    t.history[0] = *line;
+    t.history_len[0] = len;
+    if t.history_count < HISTORY_MAX {
+        t.history_count += 1;
+    }
+}
+
+fn erase_cursor() {
+    let t = term();
+    if !t.cursor_on {
+        return;
+    }
+    draw_cursor(false);
+}
+
+fn draw_cursor(on: bool) {
+    let t = term();
+    t.cursor_on = on;
+    let id = layer_id();
+    let x = inner_x(t.cursor_x);
+    let y = inner_y(t.cursor_y);
+    let color = if on {
+        window::rgb(0xffffff)
+    } else {
+        window::rgb(0x000000)
+    };
+    crate::interrupt::disable();
+    layer::with_layers(|layers| {
+        layers
+            .layer_mut(id)
+            .window
+            .fill_rect(x, y, 7, 15, color);
+    });
+    crate::interrupt::enable();
+}
+
+fn redraw_cursor_cell() {
+    let t = term();
+    request_rect(inner_x(t.cursor_x), inner_y(t.cursor_y), 8, 16);
+}
+
+fn request_rect(x: u32, y: u32, w: u32, h: u32) {
+    if unsafe { !LIVE } {
+        return;
+    }
     mainloop::request_window(WindowOp::DrawRect {
-        layer: id,
-        x: 4,
-        y: 24,
-        w: 7,
-        h: 15,
+        layer: layer_id(),
+        x: x as i32,
+        y: y as i32,
+        w: w as i32,
+        h: h as i32,
     });
 }

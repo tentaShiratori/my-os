@@ -2,7 +2,7 @@
 
 x86-64 の PC で、OS を介さずに UEFI からプログラムを起動する学習用リポジトリです。
 
-いま入っているのは、第 2 章から第 16 章に相当する内容です。
+いま入っているのは、第 2 章から第 17 章に相当する内容です。
 
 - 第 2 章: UEFI アプリがメモリマップを取得し、ファイルへ保存する（履歴上の実装）
 - 第 3 章: ブートローダがカーネルを読み込み、両方からフレームバッファへピクセルを描く
@@ -19,6 +19,7 @@ x86-64 の PC で、OS を介さずに UEFI からプログラムを起動する
 - 第 14 章: タスクの睡眠と起床、タスクごとの待ち行列、優先度
 - 第 15 章: 窓の操作をメインへ集める、アクティブな窓、ターミナル窓
 - 第 16 章: ターミナルへの文字入力、echo / clear / lspci、コマンド履歴
+- 第 17 章: FAT32 の起動ディスク、ボリュームの読み込み、ls
 
 UEFI の型と定数には [r-efi](https://crates.io/crates/r-efi) を使います。選んだ理由と、EDK II との関係は [docs/uefi-and-r-efi.md](docs/uefi-and-r-efi.md) に書いてあります。
 
@@ -63,7 +64,7 @@ mise run build
 mise run run
 ```
 
-`mise install` が Rust 1.95.0 と、`x86_64-unknown-uefi` / `x86_64-unknown-none` を入れます。`mise run build` はブートローダとカーネルを作ります。`mise run run` は `esp/EFI/BOOT/BOOTX64.EFI` と `esp/kernel.elf` を置いてから QEMU を起動します。起動ディスクだけ欲しいときは `mise run image` です。
+`mise install` が Rust 1.95.0 と、`x86_64-unknown-uefi` / `x86_64-unknown-none` を入れます。`mise run build` はブートローダとカーネルを作ります。`mise run image` は `esp` フォルダを用意し、その中身を FAT32 の `disk.img` に入れます。Windows には `mkfs.fat` が無いので、イメージ作りはリポジトリ内の `fatimg`（fatfs）が行います。`mise run run` は `disk.img` から QEMU を起動します。
 
 QEMU の場所は自動で探します。Windows では PATH に無くても、`C:\Program Files\qemu\qemu-system-x86_64.exe` を見ます。見つからないときは、環境変数 `QEMU` と `OVMF_CODE` にパスを入れてください。Windows の QEMU には `edk2-x86_64-code.fd` があっても、変数ファイルの雛形 `edk2-i386-vars.fd` が無いことがあります。そのときは `mise run run` が `qemu-img create -f raw edk2-vars.fd 540672` で書き込み用の変数ファイルを作ります。
 
@@ -177,8 +178,9 @@ FAT のディスクイメージを自分で作る場合も、配置は同じで�
 4. ピクセル形式に合った書き込み役を選び、緑の矩形を描く
 5. 起動ディスクから `\kernel.elf` を読む
 6. ELF のロード可能なセグメントを、リンク時に決めた番地へコピーする
-7. メモリマップを取り、`ExitBootServices` を呼ぶ
-8. カーネルの入口へ飛び、フレームバッファ情報とメモリマップを渡す
+7. メモリマップを取り、`\memmap` に書いてから、ディスクの先頭 16MiB を読む
+8. `ExitBootServices` を呼ぶ
+9. カーネルの入口へ飛び、フレームバッファ情報、メモリマップ、ボリュームを渡す
 
 ### カーネル
 

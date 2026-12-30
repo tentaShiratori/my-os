@@ -1,0 +1,8 @@
+[package]
+name = "fatimg"
+version = "0.1.0"
+edition = "2021"
+description = "FAT32 のディスクイメージを作り、中にファイルを入れる"
+
+[dependencies]
+fatfs = "0.3"

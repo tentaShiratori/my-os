@@ -9,10 +9,11 @@
 mod console;
 mod elf;
 mod fs;
+mod volume;
 
 use common::{
-    FrameBufferConfig, FrameBufferWriter, MemoryMap, PixelColor, PixelWriter, PIXEL_BGR,
-    PIXEL_BLT_ONLY, PIXEL_RGB,
+    FrameBufferConfig, FrameBufferWriter, MemoryMap, PixelColor, PixelWriter, VolumeImage,
+    PIXEL_BGR, PIXEL_BLT_ONLY, PIXEL_RGB,
 };
 use console::Console;
 use core::ffi::c_void;
@@ -76,13 +77,19 @@ unsafe fn boot(
     let root = fs::open_root_dir(image_handle, boot_services)?;
     let mut kernel_name = fs::utf16_kernel_name();
     let (kernel_bytes, kernel_size) = fs::read_file(root, boot_services, &mut kernel_name)?;
-    ((*root).close)(root);
 
     let entry = elf::load_kernel(boot_services, kernel_bytes, kernel_size)?;
     ((*boot_services).free_pool)(kernel_bytes as *mut c_void);
 
     console.write_ascii("Getting memory map...\r\n");
     let mut memory_map = obtain_memory_map(boot_services)?;
+    // あとで `cat memmap` できるように、いまの内容をファイルへ書く。
+    let snapshot = snapshot_memory_map(boot_services, &memory_map)?;
+    let _ = write_memmap_file(root, &snapshot);
+
+    console.write_ascii("Reading volume image...\r\n");
+    let volume = volume::load_volume(image_handle, boot_services, root)?;
+    ((*root).close)(root);
 
     console.write_ascii("Finding ACPI RSDP...\r\n");
     let rsdp = find_rsdp(system_table);
@@ -91,10 +98,196 @@ unsafe fn boot(
     exit_boot_services(image_handle, boot_services, &mut memory_map)?;
 
     // ここから先はブートサービスも ConOut も使えない。
-    // メモリマップのバッファは AllocatePool したまま残し、カーネルへ渡す。
-    let kernel_main: extern "sysv64" fn(*const FrameBufferConfig, *const MemoryMap, *const u8) -> ! =
-        core::mem::transmute(entry as usize);
-    kernel_main(&frame_buffer, &memory_map, rsdp);
+    // メモリマップとボリュームのバッファは残し、カーネルへ渡す。
+    let kernel_main: extern "sysv64" fn(
+        *const FrameBufferConfig,
+        *const MemoryMap,
+        *const u8,
+        *const VolumeImage,
+    ) -> ! = core::mem::transmute(entry as usize);
+    kernel_main(&frame_buffer, &memory_map, rsdp, &volume);
+}
+
+/// 確保済みのバッファへ、いまのメモリマップを取り直す。
+unsafe fn snapshot_memory_map(
+    boot_services: *mut efi::BootServices,
+    memory_map: &MemoryMap,
+) -> Result<MemoryMap, &'static str> {
+    let mut bytes = memory_map.bytes;
+    let mut map_key = 0usize;
+    let mut descriptor_size = memory_map.descriptor_size;
+    let mut descriptor_version = 0u32;
+    let status = ((*boot_services).get_memory_map)(
+        &mut bytes,
+        memory_map.buffer as *mut efi::MemoryDescriptor,
+        &mut map_key,
+        &mut descriptor_size,
+        &mut descriptor_version,
+    );
+    if status.is_error() {
+        return Err("GetMemoryMap snapshot failed");
+    }
+    Ok(MemoryMap {
+        buffer: memory_map.buffer,
+        bytes,
+        descriptor_size,
+    })
+}
+
+/// メモリマップを、人が読める文字にして `\memmap` へ書く。
+unsafe fn write_memmap_file(
+    root: *mut r_efi::protocols::file::Protocol,
+    memory_map: &MemoryMap,
+) -> Result<(), &'static str> {
+    let mut text = [0u8; 24 * 1024];
+    let mut len = 0usize;
+    len = push_str(&mut text, len, b"Index, Type, Type(name), PhysicalStart, Pages\r\n");
+    let mut index = 0usize;
+    let count = if memory_map.descriptor_size == 0 {
+        0
+    } else {
+        memory_map.bytes / memory_map.descriptor_size
+    };
+    while index < count {
+        let desc = memory_map
+            .buffer
+            .add(index * memory_map.descriptor_size) as *const common_desc::Descriptor;
+        let desc = &*desc;
+        len = push_u64(&mut text, len, index as u64);
+        len = push_str(&mut text, len, b", ");
+        len = push_u64(&mut text, len, desc.type_ as u64);
+        len = push_str(&mut text, len, b", ");
+        len = push_str(&mut text, len, type_name(desc.type_));
+        len = push_str(&mut text, len, b", ");
+        len = push_hex(&mut text, len, desc.physical_start);
+        len = push_str(&mut text, len, b", ");
+        len = push_u64(&mut text, len, desc.number_of_pages);
+        len = push_str(&mut text, len, b"\r\n");
+        index += 1;
+        if len + 80 >= text.len() {
+            break;
+        }
+    }
+
+    let mut name = utf16_memmap();
+    let mut file_handle: *mut r_efi::protocols::file::Protocol = ptr::null_mut();
+    let status = ((*root).open)(
+        root,
+        &mut file_handle,
+        name.as_mut_ptr(),
+        r_efi::protocols::file::MODE_READ
+            | r_efi::protocols::file::MODE_WRITE
+            | r_efi::protocols::file::MODE_CREATE,
+        0,
+    );
+    if status.is_error() || file_handle.is_null() {
+        return Err("open memmap failed");
+    }
+    // 前の内容が残らないよう、先頭から書く。短いファイルになるとは限らない。
+    let mut write_size = len;
+    let status = ((*file_handle).write)(
+        file_handle,
+        &mut write_size,
+        text.as_mut_ptr() as *mut c_void,
+    );
+    let _ = ((*file_handle).flush)(file_handle);
+    ((*file_handle).close)(file_handle);
+    if status.is_error() {
+        return Err("write memmap failed");
+    }
+    Ok(())
+}
+
+mod common_desc {
+    #[repr(C)]
+    pub struct Descriptor {
+        pub type_: u32,
+        pub physical_start: u64,
+        pub virtual_start: u64,
+        pub number_of_pages: u64,
+        pub attribute: u64,
+    }
+}
+
+fn type_name(type_: u32) -> &'static [u8] {
+    match type_ {
+        0 => b"Reserved",
+        1 => b"LoaderCode",
+        2 => b"LoaderData",
+        3 => b"BootCode",
+        4 => b"BootData",
+        5 => b"RuntimeCode",
+        6 => b"RuntimeData",
+        7 => b"Conventional",
+        8 => b"Unusable",
+        9 => b"ACPIReclaim",
+        10 => b"ACPIMemNVS",
+        11 => b"MMIO",
+        12 => b"MMIOPort",
+        13 => b"PalCode",
+        14 => b"Persistent",
+        _ => b"Unknown",
+    }
+}
+
+fn push_str(buf: &mut [u8], mut at: usize, text: &[u8]) -> usize {
+    let mut i = 0;
+    while i < text.len() && at < buf.len() {
+        buf[at] = text[i];
+        at += 1;
+        i += 1;
+    }
+    at
+}
+
+fn push_u64(buf: &mut [u8], at: usize, mut value: u64) -> usize {
+    if value == 0 {
+        return push_str(buf, at, b"0");
+    }
+    let mut tmp = [0u8; 20];
+    let mut n = 20;
+    while value > 0 {
+        n -= 1;
+        tmp[n] = b'0' + (value % 10) as u8;
+        value /= 10;
+    }
+    push_str(buf, at, &tmp[n..])
+}
+
+fn push_hex(buf: &mut [u8], at: usize, value: u64) -> usize {
+    let mut at = push_str(buf, at, b"0x");
+    let mut started = false;
+    let mut shift = 60;
+    loop {
+        let digit = ((value >> shift) & 0xf) as u8;
+        if digit != 0 || started || shift == 0 {
+            started = true;
+            let ch = if digit < 10 {
+                b'0' + digit
+            } else {
+                b'a' + (digit - 10)
+            };
+            at = push_str(buf, at, &[ch]);
+        }
+        if shift == 0 {
+            break;
+        }
+        shift -= 4;
+    }
+    at
+}
+
+fn utf16_memmap() -> [u16; 8] {
+    [
+        b'\\' as u16,
+        b'm' as u16,
+        b'e' as u16,
+        b'm' as u16,
+        b'm' as u16,
+        b'a' as u16,
+        b'p' as u16,
+        0,
+    ]
 }
 
 /// UEFI の設定テーブルから、ACPI の RSDP を探す。先に 2.0 を見る。

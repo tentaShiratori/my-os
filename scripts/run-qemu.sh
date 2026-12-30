@@ -103,8 +103,12 @@ else
   "$qemu_img" create -f raw "$vars_file" 540672 >/dev/null
 fi
 
-if [[ ! -f esp/EFI/BOOT/BOOTX64.EFI || ! -f esp/kernel.elf ]]; then
-  echo "esp フォルダが足りません。先に mise run image を実行してください。" >&2
+if [[ -f disk.img ]]; then
+  boot_drive="format=raw,file=disk.img"
+elif [[ -f esp/EFI/BOOT/BOOTX64.EFI && -f esp/kernel.elf ]]; then
+  boot_drive="format=raw,file=fat:rw:esp"
+else
+  echo "起動ディスクがありません。先に mise run image を実行してください。" >&2
   exit 1
 fi
 
@@ -113,7 +117,7 @@ qemu_args=(
   -m 512M
   -drive "if=pflash,format=raw,readonly=on,file=$ovmf_code"
   -drive "if=pflash,format=raw,file=$vars_file"
-  -drive format=raw,file=fat:rw:esp
+  -drive "$boot_drive"
   -device qemu-xhci,id=xhci
   -device usb-mouse,bus=xhci.0
   -device usb-kbd,bus=xhci.0

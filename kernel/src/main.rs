@@ -7,6 +7,7 @@ extern crate alloc;
 
 mod acpi;
 mod console;
+mod fat;
 mod font;
 mod graphics;
 mod heap;
@@ -28,7 +29,7 @@ mod timer;
 mod window;
 mod xhci;
 
-use common::{FrameBufferConfig, MemoryMap, PixelColor};
+use common::{FrameBufferConfig, MemoryMap, PixelColor, VolumeImage};
 use core::panic::PanicInfo;
 use font::write_string;
 use layer::Layer;
@@ -55,8 +56,9 @@ pub extern "sysv64" fn kernel_main(
     config: *const FrameBufferConfig,
     memory_map: *const MemoryMap,
     rsdp: *const u8,
+    volume: *const VolumeImage,
 ) -> ! {
-    stack::switch_and_run(config, memory_map, rsdp)
+    stack::switch_and_run(config, memory_map, rsdp, volume)
 }
 
 /// 専用スタック上で動く、本来のカーネル処理。
@@ -65,15 +67,20 @@ pub extern "sysv64" fn kernel_main_new_stack(
     config: *const FrameBufferConfig,
     memory_map: *const MemoryMap,
     rsdp: *const u8,
+    volume: *const VolumeImage,
 ) -> ! {
     interrupt::disable();
-    initialize_kernel(config, memory_map, rsdp);
+    initialize_kernel(config, memory_map, rsdp, volume);
 
     console::init();
     setup_layers();
     print_memory_map();
     pci::scan_all();
     print_pci_list();
+    match fat::init(unsafe { volume_ref() }) {
+        Ok(()) => printk!("FAT ready\n"),
+        Err(message) => printk!("FAT error: {}\n", message),
+    }
     print_acpi();
     printk!("APIC timer freq: {} Hz\n", timer::frequency());
 
@@ -224,10 +231,20 @@ fn draw_text_box(text: &TextBox, cursor_on: bool) {
     });
 }
 
+static mut VOLUME: VolumeImage = VolumeImage {
+    data: core::ptr::null(),
+    bytes: 0,
+};
+
+unsafe fn volume_ref() -> &'static VolumeImage {
+    &*core::ptr::addr_of!(VOLUME)
+}
+
 fn initialize_kernel(
     config: *const FrameBufferConfig,
     memory_map: *const MemoryMap,
     _rsdp: *const u8,
+    volume: *const VolumeImage,
 ) {
     if config.is_null() || memory_map.is_null() {
         loop {}
@@ -252,6 +269,11 @@ fn initialize_kernel(
     interrupt::init(segment::KERNEL_CS);
     paging::init_identity();
     memory::init();
+    if !volume.is_null() {
+        unsafe {
+            VOLUME = *volume;
+        }
+    }
     reserve_used_regions(&boot_map);
 
     if heap::init().is_err() {
@@ -457,6 +479,11 @@ fn reserve_used_regions(boot_map: &MemoryMap) {
     if !boot_map.buffer.is_null() {
         let start = boot_map.buffer as u64;
         memory::reserve(start, start + boot_map.bytes as u64);
+    }
+    let volume = unsafe { VOLUME };
+    if !volume.data.is_null() && volume.bytes > 0 {
+        let start = volume.data as u64;
+        memory::reserve(start, start + volume.bytes as u64);
     }
 }
 

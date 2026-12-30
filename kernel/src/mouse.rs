@@ -82,24 +82,48 @@ fn window_write(window: &mut Window, x: i32, y: i32, color: PixelColor) {
 pub struct MouseCursor {
     pub pos: Vector2D,
     layer_id: usize,
+    /// 左ボタンを押しているあいだ、つかんでいるレイヤ。
+    grabbed: Option<usize>,
 }
 
 impl MouseCursor {
     pub fn new(pos: Vector2D, layer_id: usize) -> Self {
-        Self { pos, layer_id }
+        Self {
+            pos,
+            layer_id,
+            grabbed: None,
+        }
     }
 
-    pub fn move_by(&mut self, dx: i32, dy: i32, screen_w: i32, screen_h: i32) {
+    /// 移動とボタンの状態を受け取る。左ボタンはビット0。
+    pub fn on_report(&mut self, dx: i32, dy: i32, buttons: u8, screen_w: i32, screen_h: i32) {
         let old_x = self.pos.x;
         let old_y = self.pos.y;
+        // 画面の外へ出ないようにする。端で反対側へ回り込まない。
         self.pos.x = clamp(self.pos.x + dx, 0, screen_w - 1);
         self.pos.y = clamp(self.pos.y + dy, 0, screen_h - 1);
+        let moved_x = self.pos.x - old_x;
+        let moved_y = self.pos.y - old_y;
+        let left = buttons & 1 != 0;
 
         layer::with_layers(|layers| {
             layers.move_to(self.layer_id, self.pos.x, self.pos.y);
-            // 古い位置と新しい位置の両方を描き直す。下のレイヤが戻る。
-            layers.draw_rect(old_x, old_y, CURSOR_WIDTH, CURSOR_HEIGHT);
-            layers.draw_rect(self.pos.x, self.pos.y, CURSOR_WIDTH, CURSOR_HEIGHT);
+
+            if left {
+                if self.grabbed.is_none() {
+                    // 押した瞬間に、カーソルの下のいちばん手前を探す。
+                    if let Some(id) = layers.find_top_at(self.pos.x, self.pos.y, self.layer_id) {
+                        if layers.layer(id).draggable {
+                            self.grabbed = Some(id);
+                        }
+                    }
+                }
+                if let Some(id) = self.grabbed {
+                    layers.move_by(id, moved_x, moved_y);
+                }
+            } else {
+                self.grabbed = None;
+            }
         });
     }
 }

@@ -1,4 +1,4 @@
-//! カーネル。ヒープを用意し、ウィンドウを重ねてマウスを動かす。
+//! カーネル。枠付きウィンドウを重ね、マウスで動かせるようにする。
 
 #![no_std]
 #![no_main]
@@ -98,6 +98,7 @@ pub extern "sysv64" fn kernel_main_new_stack(
         );
         loop {}
     }
+    graphics::init_back_buffer();
     timer::init();
 
     console::init();
@@ -114,7 +115,6 @@ pub extern "sysv64" fn kernel_main_new_stack(
     let mut cursor = MouseCursor::new(Vector2D::new(200, 160), cursor_id);
     layer::with_layers(|layers| {
         layers.move_to(cursor_id, 200, 160);
-        layers.draw_rect(200, 160, mouse::CURSOR_WIDTH, mouse::CURSOR_HEIGHT);
     });
 
     match pci::find_xhci() {
@@ -127,15 +127,55 @@ pub extern "sysv64" fn kernel_main_new_stack(
 
     interrupt::enable();
 
+    // 第10章では待ちのあいだも数え続ける。あとでタイマ待ちに変える。
+    let mut count = 0u64;
     loop {
-        let message = mainloop::wait_for_message();
-        cursor.move_by(
-            message.dx as i32,
-            message.dy as i32,
-            width as i32,
-            height as i32,
-        );
+        count = count.wrapping_add(1);
+        draw_counter(count);
+
+        while let Some(message) = mainloop::receive_message() {
+            cursor.on_report(
+                message.dx as i32,
+                message.dy as i32,
+                message.buttons,
+                width as i32,
+                height as i32,
+            );
+        }
     }
+}
+
+fn draw_counter(count: u64) {
+    let id = main_window_id();
+    let mut buf = [0u8; 20];
+    let text = format_u64(count, &mut buf);
+    layer::with_layers(|layers| {
+        let window = &mut layers.layer_mut(id).window;
+        window.fill_rect(24, 28, 8 * 20, 16, window::rgb(0xffffff));
+        window.write_string(
+            24,
+            28,
+            text,
+            window::rgb(0x000000),
+            Some(window::rgb(0xffffff)),
+            &font::FONT_UNSCII_16,
+        );
+        layers.draw_id(id);
+    });
+}
+
+fn format_u64(mut value: u64, buf: &mut [u8; 20]) -> &str {
+    if value == 0 {
+        buf[0] = b'0';
+        return unsafe { core::str::from_utf8_unchecked(&buf[..1]) };
+    }
+    let mut i = 20;
+    while value > 0 {
+        i -= 1;
+        buf[i] = b'0' + (value % 10) as u8;
+        value /= 10;
+    }
+    unsafe { core::str::from_utf8_unchecked(&buf[i..]) }
 }
 
 fn setup_mouse_with_interrupt(device: &pci::PciDevice) -> Result<(), &'static str> {
@@ -151,9 +191,14 @@ fn setup_mouse_with_interrupt(device: &pci::PciDevice) -> Result<(), &'static st
 }
 
 static mut MOUSE_LAYER: usize = 0;
+static mut MAIN_WINDOW: usize = 0;
 
 fn mouse_layer_id() -> usize {
     unsafe { MOUSE_LAYER }
+}
+
+fn main_window_id() -> usize {
+    unsafe { MAIN_WINDOW }
 }
 
 fn setup_layers() {
@@ -168,27 +213,22 @@ fn setup_layers() {
     let mut console_window = Window::new(console_w, console_h, format);
     console_window.fill(PixelColor::new(0, 0, 0));
 
+    let mut main_window = Window::new(160, 68, format);
+    window::draw_window(&mut main_window, "Hello Window");
+    main_window.fill_rect(8, 28, 144, 32, window::rgb(0xffffff));
+
     let cursor_window = mouse::make_cursor_window();
 
     layer::init();
     layer::with_layers(|layers| {
-        layers.add(Layer {
-            window: background,
-            x: 0,
-            y: 0,
-        });
-        let console_id = layers.add(Layer {
-            window: console_window,
-            x: CONSOLE_X,
-            y: CONSOLE_Y,
-        });
-        let mouse_id = layers.add(Layer {
-            window: cursor_window,
-            x: 200,
-            y: 160,
-        });
+        layers.add(Layer::new(background, 0, 0));
+        let console_id = layers.add(Layer::new(console_window, CONSOLE_X, CONSOLE_Y));
+        let main_id = layers.add(Layer::new(main_window, 80, 72));
+        layers.set_draggable(main_id, true);
+        let mouse_id = layers.add(Layer::new(cursor_window, 200, 160));
         unsafe {
             MOUSE_LAYER = mouse_id;
+            MAIN_WINDOW = main_id;
         }
         console::attach_window(console_id);
         layers.draw_all();

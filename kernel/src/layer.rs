@@ -9,6 +9,19 @@ pub struct Layer {
     pub window: Window,
     pub x: i32,
     pub y: i32,
+    /// マウスでつかんで動かせるか。
+    pub draggable: bool,
+}
+
+impl Layer {
+    pub fn new(window: Window, x: i32, y: i32) -> Self {
+        Self {
+            window,
+            x,
+            y,
+            draggable: false,
+        }
+    }
 }
 
 pub struct LayerManager {
@@ -32,29 +45,117 @@ impl LayerManager {
         id
     }
 
+    pub fn layer(&self, id: usize) -> &Layer {
+        &self.layers[id]
+    }
+
     pub fn layer_mut(&mut self, id: usize) -> &mut Layer {
         &mut self.layers[id]
     }
 
+    pub fn set_draggable(&mut self, id: usize, draggable: bool) {
+        self.layers[id].draggable = draggable;
+    }
+
     pub fn move_to(&mut self, id: usize, x: i32, y: i32) {
+        let old_x = self.layers[id].x;
+        let old_y = self.layers[id].y;
+        let width = self.layers[id].window.width() as i32;
+        let height = self.layers[id].window.height() as i32;
         self.layers[id].x = x;
         self.layers[id].y = y;
+        // 移動前と移動後の両方を描き直す。
+        self.draw_rect(old_x, old_y, width, height);
+        self.draw_rect(x, y, width, height);
+    }
+
+    pub fn move_by(&mut self, id: usize, dx: i32, dy: i32) {
+        let x = self.layers[id].x + dx;
+        let y = self.layers[id].y + dy;
+        self.move_to(id, x, y);
     }
 
     /// 画面の矩形を、下のレイヤから描き直す。
     /// 各レイヤは影バッファの重なった部分をまとめて写す。透明な画素は飛ばす。
     pub fn draw_rect(&self, x: i32, y: i32, width: i32, height: i32) {
-        let mut i = 0;
-        while i < self.order.len() {
-            let layer = &self.layers[self.order[i]];
-            self.blit_overlap(layer, x, y, width, height);
-            i += 1;
-        }
+        self.draw_rect_from(0, x, y, width, height);
+    }
+
+    /// 指定した重ね順より下は描き直さない。内容だけ変えたときに使う。
+    pub fn draw_id(&self, id: usize) {
+        let layer = &self.layers[id];
+        let height_index = self.height_of(id);
+        self.draw_rect_from(
+            height_index,
+            layer.x,
+            layer.y,
+            layer.window.width() as i32,
+            layer.window.height() as i32,
+        );
     }
 
     pub fn draw_all(&self) {
         let (width, height) = graphics::screen_size();
         self.draw_rect(0, 0, width as i32, height as i32);
+    }
+
+    /// その座標で、いちばん上にある不透明なレイヤを返す。
+    /// `skip` は探さないレイヤ。マウスカーソル自身を除くときに使う。
+    pub fn find_top_at(&self, x: i32, y: i32, skip: usize) -> Option<usize> {
+        let mut i = self.order.len();
+        while i > 0 {
+            i -= 1;
+            let id = self.order[i];
+            if id == skip {
+                continue;
+            }
+            let layer = &self.layers[id];
+            let local_x = x - layer.x;
+            let local_y = y - layer.y;
+            if local_x < 0 || local_y < 0 {
+                continue;
+            }
+            let local_x = local_x as u32;
+            let local_y = local_y as u32;
+            if local_x >= layer.window.width() || local_y >= layer.window.height() {
+                continue;
+            }
+            if !layer.window.is_transparent_at(local_x, local_y) {
+                return Some(id);
+            }
+        }
+        None
+    }
+
+    fn height_of(&self, id: usize) -> usize {
+        let mut i = 0;
+        while i < self.order.len() {
+            if self.order[i] == id {
+                return i;
+            }
+            i += 1;
+        }
+        0
+    }
+
+    fn draw_rect_from(&self, start: usize, x: i32, y: i32, width: i32, height: i32) {
+        let (screen_w, screen_h) = graphics::screen_size();
+        // 描く範囲を画面の内側へ切り詰める。
+        let left = max_i32(x, 0);
+        let top = max_i32(y, 0);
+        let right = min_i32(x + width, screen_w as i32);
+        let bottom = min_i32(y + height, screen_h as i32);
+        if left >= right || top >= bottom {
+            return;
+        }
+
+        let mut i = start;
+        while i < self.order.len() {
+            let layer = &self.layers[self.order[i]];
+            self.blit_overlap(layer, left, top, right - left, bottom - top);
+            i += 1;
+        }
+        graphics::flush_rect(left, top, right - left, bottom - top);
     }
 
     fn blit_overlap(&self, layer: &Layer, x: i32, y: i32, width: i32, height: i32) {

@@ -116,6 +116,7 @@ qemu_args=(
   -drive format=raw,file=fat:rw:esp
   -device qemu-xhci,id=xhci
   -device usb-mouse,bus=xhci.0
+  -device usb-kbd,bus=xhci.0
   -net none
 )
 

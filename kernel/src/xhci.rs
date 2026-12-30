@@ -125,6 +125,18 @@ pub struct Xhc {
     mouse_dci: u8,
     mouse_ready: bool,
     report: Aligned<[u8; 8]>,
+    /// キーボード用。マウスとは別のスロットとリングを使う。
+    kbd_ctx: DeviceContext,
+    kbd_ep0: Ring,
+    kbd_interrupt: Ring,
+    kbd_slot: u8,
+    kbd_dci: u8,
+    kbd_ready: bool,
+    kbd_report: Aligned<[u8; 8]>,
+    kbd_prev: [u8; 8],
+    /// いま設定している装置。制御転送がこちらを見る。
+    active_slot: u8,
+    active_ep0_is_kbd: bool,
 }
 
 // リングの物理番地を固定するため、コントローラは静的領域に置く。
@@ -155,7 +167,7 @@ pub fn init_from_pci(device: &PciDevice) -> Result<(), &'static str> {
         let controller = &mut *core::ptr::addr_of_mut!(CONTROLLER);
         *controller = Xhc::new(mmio);
         controller.initialize()?;
-        controller.find_and_setup_mouse()?;
+        controller.find_and_setup_devices()?;
         CONTROLLER_READY = true;
     }
     Ok(())
@@ -184,6 +196,16 @@ impl Xhc {
             mouse_dci: 3,
             mouse_ready: false,
             report: Aligned([0; 8]),
+            kbd_ctx: DeviceContext { bytes: [0; 2048] },
+            kbd_ep0: Ring::new(),
+            kbd_interrupt: Ring::new(),
+            kbd_slot: 0,
+            kbd_dci: 3,
+            kbd_ready: false,
+            kbd_report: Aligned([0; 8]),
+            kbd_prev: [0; 8],
+            active_slot: 0,
+            active_ep0_is_kbd: false,
         }
     }
 
@@ -244,26 +266,30 @@ impl Xhc {
         Ok(())
     }
 
-    fn find_and_setup_mouse(&mut self) -> Result<(), &'static str> {
+    fn find_and_setup_devices(&mut self) -> Result<(), &'static str> {
+        let mut found = false;
         let mut port = 1u8;
         while port <= self.max_ports {
             let portsc = self.portsc(port);
             if portsc & 1 != 0 {
                 self.reset_port(port)?;
                 self.port_id = port;
-                self.setup_mouse_device()?;
-                return Ok(());
+                if self.setup_one_device().is_ok() {
+                    found = true;
+                }
             }
             port += 1;
         }
-        Err("no USB device on xHCI ports")
+        if found {
+            Ok(())
+        } else {
+            Err("no USB device on xHCI ports")
+        }
     }
 
-    fn setup_mouse_device(&mut self) -> Result<(), &'static str> {
+    /// つながっている装置を1つ設定する。マウスかキーボードかを見て分ける。
+    fn setup_one_device(&mut self) -> Result<(), &'static str> {
         let slot = self.enable_slot()?;
-        self.slot_id = slot;
-        self.dcbaa.0[slot as usize] = self.device_ctx.bytes.as_ptr() as u64;
-
         let speed = ((self.portsc(self.port_id) >> 10) & 0x0f) as u8;
         let max_packet0 = match speed {
             4 | 5 => 512,
@@ -271,10 +297,20 @@ impl Xhc {
             _ => 8,
         };
 
-        self.address_device(slot, speed, max_packet0)?;
+        // まず種類を調べるため、空いている側の入れ物でアドレスを付ける。
+        let use_kbd_slot = self.mouse_ready;
+        self.active_ep0_is_kbd = use_kbd_slot;
+        self.active_slot = slot;
+        if use_kbd_slot {
+            self.kbd_slot = slot;
+            self.dcbaa.0[slot as usize] = self.kbd_ctx.bytes.as_ptr() as u64;
+            self.address_device_on(slot, speed, max_packet0, true)?;
+        } else {
+            self.slot_id = slot;
+            self.dcbaa.0[slot as usize] = self.device_ctx.bytes.as_ptr() as u64;
+            self.address_device_on(slot, speed, max_packet0, false)?;
+        }
 
-        let mut desc = [0u8; 18];
-        self.control_in(0x80, 6, 0x0100, 0, &mut desc)?;
         let mut conf_head = [0u8; 9];
         self.control_in(0x80, 6, 0x0200, 0, &mut conf_head)?;
         let total = u16::from_le_bytes([conf_head[2], conf_head[3]]) as usize;
@@ -282,12 +318,43 @@ impl Xhc {
         let read_len = core::cmp::min(total, conf.len());
         self.control_in(0x80, 6, 0x0200, 0, &mut conf[..read_len])?;
 
-        let mouse = parse_mouse_endpoint(&conf[..read_len]).ok_or("HID mouse endpoint not found")?;
+        if let Some(kbd) = parse_keyboard_endpoint(&conf[..read_len]) {
+            if self.kbd_ready {
+                return Ok(());
+            }
+            // 先にマウス用の入れ物で調べていたら、キーボード用へ載せ替える。
+            if !use_kbd_slot {
+                self.kbd_slot = slot;
+                self.dcbaa.0[slot as usize] = self.kbd_ctx.bytes.as_ptr() as u64;
+                self.active_ep0_is_kbd = true;
+                self.active_slot = slot;
+                self.address_device_on(slot, speed, max_packet0, true)?;
+                self.control_in(0x80, 6, 0x0200, 0, &mut conf[..read_len])?;
+            }
+            self.control_out(0x00, 9, kbd.config_value as u16, 0)?;
+            let _ = self.control_out(0x21, 0x0b, 0, kbd.interface as u16);
+            let _ = self.control_out(0x21, 0x0a, 0, kbd.interface as u16);
+            self.kbd_dci = kbd.dci;
+            self.configure_keyboard_endpoint(slot, &kbd)?;
+            self.queue_keyboard_transfer();
+            self.kbd_ready = true;
+            return Ok(());
+        }
+
+        let mouse = parse_mouse_endpoint(&conf[..read_len]).ok_or("HID endpoint not found")?;
+        if self.mouse_ready {
+            return Ok(());
+        }
+        if use_kbd_slot {
+            self.slot_id = slot;
+            self.dcbaa.0[slot as usize] = self.device_ctx.bytes.as_ptr() as u64;
+            self.active_ep0_is_kbd = false;
+            self.active_slot = slot;
+            self.address_device_on(slot, speed, max_packet0, false)?;
+        }
         self.control_out(0x00, 9, mouse.config_value as u16, 0)?;
-        // HID: SET_PROTOCOL(boot) と SET_IDLE
         let _ = self.control_out(0x21, 0x0b, 0, mouse.interface as u16);
         let _ = self.control_out(0x21, 0x0a, 0, mouse.interface as u16);
-
         self.mouse_dci = mouse.dci;
         self.configure_interrupt_endpoint(slot, &mouse)?;
         self.queue_mouse_transfer();
@@ -310,7 +377,13 @@ impl Xhc {
         Ok(slot)
     }
 
-    fn address_device(&mut self, slot: u8, speed: u8, max_packet0: u16) -> Result<(), &'static str> {
+    fn address_device_on(
+        &mut self,
+        slot: u8,
+        speed: u8,
+        max_packet0: u16,
+        keyboard: bool,
+    ) -> Result<(), &'static str> {
         self.input.bytes = [0; 2112];
         // Input Control Context: A0 と A1
         write_u32(&mut self.input.bytes, 4, 0b11);
@@ -328,20 +401,29 @@ impl Xhc {
             (self.port_id as u32) << 16,
         );
 
+        let ep0_phys = if keyboard {
+            self.kbd_ep0.phys()
+        } else {
+            self.ep0.phys()
+        };
         let ep0_off = self.context_size * 2;
         write_u32(&mut self.input.bytes, ep0_off + 4, (3 << 1) | (4 << 3) | ((max_packet0 as u32) << 16));
-        write_u64(
-            &mut self.input.bytes,
-            ep0_off + 8,
-            self.ep0.phys() | 1,
-        );
+        write_u64(&mut self.input.bytes, ep0_off + 8, ep0_phys | 1);
         write_u32(&mut self.input.bytes, ep0_off + 16, 8);
 
-        self.ep0.trbs.0[RING_SIZE - 1] = Trb {
-            parameter: self.ep0.phys(),
-            status: 0,
-            control: (TRB_LINK << 10) | (1 << 1) | 1,
-        };
+        if keyboard {
+            self.kbd_ep0.trbs.0[RING_SIZE - 1] = Trb {
+                parameter: ep0_phys,
+                status: 0,
+                control: (TRB_LINK << 10) | (1 << 1) | 1,
+            };
+        } else {
+            self.ep0.trbs.0[RING_SIZE - 1] = Trb {
+                parameter: ep0_phys,
+                status: 0,
+                control: (TRB_LINK << 10) | (1 << 1) | 1,
+            };
+        }
 
         self.cmd.push(Trb {
             parameter: self.input.bytes.as_ptr() as u64,
@@ -367,10 +449,12 @@ impl Xhc {
 
         // 既存の Slot Context をデバイスコンテキストからコピーする。
         let slot_off = self.context_size;
-        copy_context(
-            &self.device_ctx.bytes[0..self.context_size],
-            &mut self.input.bytes[slot_off..slot_off + self.context_size],
-        );
+        let ctx = if slot == self.kbd_slot {
+            &self.kbd_ctx.bytes[0..self.context_size]
+        } else {
+            &self.device_ctx.bytes[0..self.context_size]
+        };
+        copy_context(ctx, &mut self.input.bytes[slot_off..slot_off + self.context_size]);
         let slot_dw0 = read_u32(&self.input.bytes, slot_off);
         write_u32(
             &mut self.input.bytes,
@@ -417,24 +501,24 @@ impl Xhc {
         data: &mut [u8],
     ) -> Result<(), &'static str> {
         let setup = setup_packet(request_type, request, value, index, data.len() as u16);
-        self.ep0.push(Trb {
+        self.active_ep0().push(Trb {
             parameter: setup,
             status: 8,
             control: (TRB_SETUP << 10) | (1 << 6) | (3 << 16),
         });
         if !data.is_empty() {
-            self.ep0.push(Trb {
+            self.active_ep0().push(Trb {
                 parameter: data.as_ptr() as u64,
                 status: data.len() as u32,
                 control: (TRB_DATA << 10) | (1 << 16),
             });
         }
-        self.ep0.push(Trb {
+        self.active_ep0().push(Trb {
             parameter: 0,
             status: 0,
             control: (TRB_STATUS << 10) | (1 << 5),
         });
-        self.ring_doorbell(self.slot_id, 1);
+        self.ring_doorbell(self.active_slot, 1);
         let event = self.wait_event(TRB_TRANSFER_EVENT)?;
         if completion_code(event) != 1 && completion_code(event) != 13 {
             return Err("control IN transfer failed");
@@ -450,22 +534,30 @@ impl Xhc {
         index: u16,
     ) -> Result<(), &'static str> {
         let setup = setup_packet(request_type, request, value, index, 0);
-        self.ep0.push(Trb {
+        self.active_ep0().push(Trb {
             parameter: setup,
             status: 8,
             control: (TRB_SETUP << 10) | (1 << 6),
         });
-        self.ep0.push(Trb {
+        self.active_ep0().push(Trb {
             parameter: 0,
             status: 0,
             control: (TRB_STATUS << 10) | (1 << 5) | (1 << 16),
         });
-        self.ring_doorbell(self.slot_id, 1);
+        self.ring_doorbell(self.active_slot, 1);
         let event = self.wait_event(TRB_TRANSFER_EVENT)?;
         if completion_code(event) != 1 {
             return Err("control OUT transfer failed");
         }
         Ok(())
+    }
+
+    fn active_ep0(&mut self) -> &mut Ring {
+        if self.active_ep0_is_kbd {
+            &mut self.kbd_ep0
+        } else {
+            &mut self.ep0
+        }
     }
 
     fn queue_mouse_transfer(&mut self) {
@@ -477,23 +569,93 @@ impl Xhc {
         self.ring_doorbell(self.slot_id, self.mouse_dci);
     }
 
-    /// イベントリングからマウスレポートを1件取り出す。割り込みハンドラから呼ぶ。
-    /// 戻り値は (ボタン, 横の移動, 縦の移動)。左ボタンはビット0。
-    pub fn take_mouse_report(&mut self) -> Option<(u8, i8, i8)> {
-        if !self.mouse_ready {
-            return None;
+    fn queue_keyboard_transfer(&mut self) {
+        self.kbd_interrupt.push(Trb {
+            parameter: self.kbd_report.0.as_ptr() as u64,
+            status: 8,
+            control: (TRB_NORMAL << 10) | (1 << 5),
+        });
+        self.ring_doorbell(self.kbd_slot, self.kbd_dci);
+    }
+
+    fn configure_keyboard_endpoint(
+        &mut self,
+        slot: u8,
+        kbd: &MouseEndpoint,
+    ) -> Result<(), &'static str> {
+        self.input.bytes = [0; 2112];
+        let dci = kbd.dci as usize;
+        write_u32(&mut self.input.bytes, 4, 1 | (1 << dci));
+
+        let slot_off = self.context_size;
+        copy_context(
+            &self.kbd_ctx.bytes[0..self.context_size],
+            &mut self.input.bytes[slot_off..slot_off + self.context_size],
+        );
+        let slot_dw0 = read_u32(&self.input.bytes, slot_off);
+        write_u32(
+            &mut self.input.bytes,
+            slot_off,
+            (slot_dw0 & !(0x1f << 27)) | ((dci as u32) << 27),
+        );
+
+        let ep_off = self.context_size * (dci + 1);
+        let interval = 3u32;
+        write_u32(&mut self.input.bytes, ep_off, interval << 16);
+        write_u32(
+            &mut self.input.bytes,
+            ep_off + 4,
+            (3 << 1) | (7 << 3) | ((kbd.max_packet as u32) << 16),
+        );
+        write_u64(
+            &mut self.input.bytes,
+            ep_off + 8,
+            self.kbd_interrupt.phys() | 1,
+        );
+        write_u32(&mut self.input.bytes, ep_off + 16, kbd.max_packet as u32);
+
+        self.kbd_interrupt.trbs.0[RING_SIZE - 1] = Trb {
+            parameter: self.kbd_interrupt.phys(),
+            status: 0,
+            control: (TRB_LINK << 10) | (1 << 1) | 1,
+        };
+
+        self.cmd.push(Trb {
+            parameter: self.input.bytes.as_ptr() as u64,
+            status: 0,
+            control: (TRB_CONFIGURE_ENDPOINT << 10) | ((slot as u32) << 24),
+        });
+        self.ring_doorbell(0, 0);
+        let event = self.wait_event(TRB_CMD_COMPLETION)?;
+        if completion_code(event) != 1 {
+            return Err("Configure keyboard endpoint failed");
         }
+        Ok(())
+    }
+
+    /// イベントを処理し、マウスなら移動、キーボードなら新しく押されたキーを返す。
+    pub fn take_event(&mut self) -> Option<HidEvent> {
         loop {
             let event = self.peek_event()?;
             self.advance_event();
             if trb_type(event) != TRB_TRANSFER_EVENT {
                 continue;
             }
-            let buttons = self.report.0[0];
-            let dx = self.report.0[1] as i8;
-            let dy = self.report.0[2] as i8;
-            self.queue_mouse_transfer();
-            return Some((buttons, dx, dy));
+            let slot = ((event.control >> 24) & 0xff) as u8;
+            if self.mouse_ready && slot == self.slot_id {
+                let buttons = self.report.0[0];
+                let dx = self.report.0[1] as i8;
+                let dy = self.report.0[2] as i8;
+                self.queue_mouse_transfer();
+                return Some(HidEvent::Mouse { buttons, dx, dy });
+            }
+            if self.kbd_ready && slot == self.kbd_slot {
+                let now = self.kbd_report.0;
+                let prev = self.kbd_prev;
+                self.kbd_prev = now;
+                self.queue_keyboard_transfer();
+                return Some(HidEvent::Keyboard { prev, now });
+            }
         }
     }
 
@@ -619,6 +781,11 @@ impl Xhc {
     }
 }
 
+pub enum HidEvent {
+    Mouse { buttons: u8, dx: i8, dy: i8 },
+    Keyboard { prev: [u8; 8], now: [u8; 8] },
+}
+
 struct MouseEndpoint {
     config_value: u8,
     interface: u8,
@@ -627,6 +794,15 @@ struct MouseEndpoint {
 }
 
 fn parse_mouse_endpoint(conf: &[u8]) -> Option<MouseEndpoint> {
+    parse_hid_endpoint(conf, 2)
+}
+
+fn parse_keyboard_endpoint(conf: &[u8]) -> Option<MouseEndpoint> {
+    parse_hid_endpoint(conf, 1)
+}
+
+/// `protocol` は 1 がキーボード、2 がマウス。
+fn parse_hid_endpoint(conf: &[u8], protocol: u8) -> Option<MouseEndpoint> {
     if conf.len() < 9 {
         return None;
     }
@@ -644,7 +820,8 @@ fn parse_mouse_endpoint(conf: &[u8]) -> Option<MouseEndpoint> {
             interface = conf[i + 2];
             let class = conf[i + 5];
             let subclass = conf[i + 6];
-            is_hid = class == 3 && (subclass == 1 || subclass == 0);
+            let proto = conf[i + 7];
+            is_hid = class == 3 && (subclass == 1 || subclass == 0) && proto == protocol;
         } else if ty == 5 && len >= 7 && is_hid {
             let addr = conf[i + 2];
             let attr = conf[i + 3];

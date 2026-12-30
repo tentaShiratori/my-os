@@ -11,6 +11,7 @@ mod font;
 mod graphics;
 mod heap;
 mod interrupt;
+mod keyboard;
 mod layer;
 mod mainloop;
 mod memory;
@@ -71,7 +72,8 @@ pub extern "sysv64" fn kernel_main_new_stack(
     print_memory_map();
     pci::scan_all();
     print_pci_list();
-    print_rsdp(rsdp);
+    print_acpi();
+    printk!("APIC timer freq: {} Hz\n", timer::frequency());
 
     let (width, height) = graphics::screen_size();
     let cursor_id = mouse_layer_id();
@@ -88,14 +90,15 @@ pub extern "sysv64" fn kernel_main_new_stack(
         None => printk!("xHCI controller not found\n"),
     }
 
-    // 確認用。200 tick のタイマは通知のたびに値を 1 増やして再登録する。
-    // 600 tick のタイマは一度だけ通知する。
-    timer::add_timer(timer::tick() + 200, 1);
-    timer::add_timer(timer::tick() + 600, 600);
+    // 0.5 秒ごとにカーソルを点滅させる。1 tick は 10 ミリ秒。
+    timer::add_timer(timer::tick() + 50, BLINK_TIMER);
 
     interrupt::enable();
 
-    let mut count = 0u64;
+    let mut text = TextBox::new();
+    let mut cursor_on = true;
+    draw_text_box(&text, cursor_on);
+
     loop {
         let message = mainloop::wait_for_message();
         match message {
@@ -103,17 +106,80 @@ pub extern "sysv64" fn kernel_main_new_stack(
                 cursor.on_report(dx as i32, dy as i32, buttons, width as i32, height as i32);
             }
             mainloop::Message::Timer { value } => {
-                if value == 600 {
-                    printk!("timer timeout 600\n");
-                } else {
-                    printk!("timer timeout value={}\n", value);
-                    timer::add_timer(timer::tick() + 200, value + 1);
+                if value == BLINK_TIMER {
+                    cursor_on = !cursor_on;
+                    draw_text_box(&text, cursor_on);
+                    timer::add_timer(timer::tick() + 50, BLINK_TIMER);
                 }
-                count = count.wrapping_add(1);
-                draw_counter(count);
+            }
+            mainloop::Message::Key { ascii } => {
+                text.input(ascii);
+                cursor_on = true;
+                draw_text_box(&text, cursor_on);
             }
         }
     }
+}
+
+const BLINK_TIMER: i64 = 1;
+const TEXT_MAX: usize = 18;
+
+struct TextBox {
+    chars: [u8; TEXT_MAX],
+    len: usize,
+}
+
+impl TextBox {
+    fn new() -> Self {
+        Self {
+            chars: [0; TEXT_MAX],
+            len: 0,
+        }
+    }
+
+    fn input(&mut self, ascii: u8) {
+        if ascii == 0x08 {
+            if self.len > 0 {
+                self.len -= 1;
+                self.chars[self.len] = 0;
+            }
+            return;
+        }
+        if ascii < 0x20 || ascii > 0x7e {
+            return;
+        }
+        // 幅を超えたら、それ以上は足さない。
+        if self.len >= TEXT_MAX {
+            return;
+        }
+        self.chars[self.len] = ascii;
+        self.len += 1;
+    }
+
+    fn as_str(&self) -> &str {
+        unsafe { core::str::from_utf8_unchecked(&self.chars[..self.len]) }
+    }
+}
+
+fn draw_text_box(text: &TextBox, cursor_on: bool) {
+    let id = text_window_id();
+    layer::with_layers(|layers| {
+        let window = &mut layers.layer_mut(id).window;
+        window.fill_rect(8, 28, 144, 16, window::rgb(0xffffff));
+        window.write_string(
+            8,
+            28,
+            text.as_str(),
+            window::rgb(0x000000),
+            Some(window::rgb(0xffffff)),
+            &font::FONT_UNSCII_16,
+        );
+        if cursor_on {
+            let x = 8 + (text.len as u32) * font::FONT_WIDTH;
+            window.fill_rect(x, 28, 2, 16, window::rgb(0x000000));
+        }
+        layers.draw_id(id);
+    });
 }
 
 fn initialize_kernel(
@@ -157,13 +223,29 @@ fn initialize_kernel(
         loop {}
     }
     graphics::init_back_buffer();
+    if acpi::init(_rsdp).is_err() {
+        // コンソールがまだ無いので、失敗はあとで表示する。
+        unsafe {
+            ACPI_FAILED = true;
+        }
+    }
     timer::init();
 }
 
-fn print_rsdp(rsdp: *const u8) {
-    match acpi::read_rsdp(rsdp) {
-        Ok(info) => printk!("RSDP ok xsdt={:#x}\n", info.xsdt_address),
-        Err(message) => printk!("RSDP error: {}\n", message),
+static mut ACPI_FAILED: bool = false;
+
+fn print_acpi() {
+    if unsafe { ACPI_FAILED } {
+        printk!("ACPI error\n");
+        return;
+    }
+    if let Some(info) = acpi::info() {
+        printk!(
+            "ACPI xsdt={:#x} fadt={:#x} pm_tmr={:#x}\n",
+            info.xsdt_address,
+            info.fadt_address,
+            info.pm_tmr_blk
+        );
     }
 }
 
@@ -214,6 +296,7 @@ fn setup_mouse_with_interrupt(device: &pci::PciDevice) -> Result<(), &'static st
 
 static mut MOUSE_LAYER: usize = 0;
 static mut MAIN_WINDOW: usize = 0;
+static mut TEXT_WINDOW: usize = 0;
 
 fn mouse_layer_id() -> usize {
     unsafe { MOUSE_LAYER }
@@ -221,6 +304,10 @@ fn mouse_layer_id() -> usize {
 
 fn main_window_id() -> usize {
     unsafe { MAIN_WINDOW }
+}
+
+fn text_window_id() -> usize {
+    unsafe { TEXT_WINDOW }
 }
 
 fn setup_layers() {
@@ -239,6 +326,10 @@ fn setup_layers() {
     window::draw_window(&mut main_window, "Hello Window");
     main_window.fill_rect(8, 28, 144, 32, window::rgb(0xffffff));
 
+    let mut text_window = Window::new(160, 52, format);
+    window::draw_window(&mut text_window, "Text Box");
+    text_window.fill_rect(4, 24, 152, 24, window::rgb(0xffffff));
+
     let cursor_window = mouse::make_cursor_window();
 
     layer::init();
@@ -247,10 +338,14 @@ fn setup_layers() {
         let console_id = layers.add(Layer::new(console_window, CONSOLE_X, CONSOLE_Y));
         let main_id = layers.add(Layer::new(main_window, 80, 72));
         layers.set_draggable(main_id, true);
+        // テキストボックスは、マウスのすぐ下の最前面にする。
+        let text_id = layers.add(Layer::new(text_window, 280, 200));
+        layers.set_draggable(text_id, true);
         let mouse_id = layers.add(Layer::new(cursor_window, 200, 160));
         unsafe {
             MOUSE_LAYER = mouse_id;
             MAIN_WINDOW = main_id;
+            TEXT_WINDOW = text_id;
         }
         console::attach_window(console_id);
         layers.draw_all();

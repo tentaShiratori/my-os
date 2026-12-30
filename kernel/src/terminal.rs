@@ -30,7 +30,7 @@ static mut TASK_ID: u64 = 0;
 static mut LIVE: bool = false;
 /// レイヤ番号から、キーを受け取るタスク番号。0 は「送らない」。
 static mut LAYER_TASK: [u64; 64] = [0; 64];
-const MAX_TERMS: usize = 6;
+const MAX_TERMS: usize = 8;
 static mut TERMS: [Terminal; MAX_TERMS] = [Terminal::new(); MAX_TERMS];
 static mut TERM_COUNT: usize = 0;
 
@@ -62,8 +62,8 @@ pub fn task_id() -> u64 {
 }
 
 pub fn layer_id() -> usize {
-    let t = term();
-    if t.task != 0 || t.layer != 0 {
+    let t = screen();
+    if t.task != 0 || t.layer != 0 || t.windowed {
         return t.layer;
     }
     unsafe { LAYER_ID }
@@ -131,6 +131,16 @@ struct Terminal {
     redirect_on: bool,
     redirect_entry: usize,
     redirect_off: u32,
+    /// 直前のコマンドの終了コード。
+    last_exit: i32,
+    /// コマンドを1回実行して終わる。パイプの右側。
+    exit_after: bool,
+    /// 標準入力のパイプ。無いときは `usize::MAX`。
+    stdin_pipe: usize,
+    /// 標準出力のパイプ。無いときは `usize::MAX`。
+    pipe_out: usize,
+    /// 窓が無いとき、文字を出す親ターミナル。無いときは `usize::MAX`。
+    host: usize,
 }
 
 impl Terminal {
@@ -157,6 +167,11 @@ impl Terminal {
             redirect_on: false,
             redirect_entry: 0,
             redirect_off: 0,
+            last_exit: 0,
+            exit_after: false,
+            stdin_pipe: usize::MAX,
+            pipe_out: usize::MAX,
+            host: usize::MAX,
         }
     }
 }
@@ -173,6 +188,17 @@ fn term() -> &'static mut Terminal {
         }
         // 起動直後は、まだタスクが無いので最初のターミナルを使う。
         &mut TERMS[0]
+    }
+}
+
+/// 文字を描くターミナル。パイプの子は、親の窓へ出す。
+fn screen() -> &'static mut Terminal {
+    unsafe {
+        let t = term();
+        if !t.windowed && t.host < TERM_COUNT && TERMS[t.host].used {
+            return &mut TERMS[t.host];
+        }
+        t
     }
 }
 
@@ -212,7 +238,9 @@ pub fn start_live() {
 /// ターミナルのタスク。キーと点滅を受け取る。
 pub extern "C" fn task_entry() {
     let windowed = term().windowed;
-    if windowed {
+    if term().exit_after {
+        run_pipe_command();
+    } else if windowed {
         draw_prompt_screen();
         arm_blink();
     } else {
@@ -290,6 +318,25 @@ fn run_noterm_command() {
         i += 1;
     }
     input_key(b'\n', 0);
+}
+
+/// パイプの右側。コマンドを1回実行し、読み側を閉じて終わる。
+fn run_pipe_command() {
+    let mut command = [0u8; LINE_MAX];
+    let len = term().command_len;
+    let mut i = 0;
+    while i < len {
+        command[i] = term().command[i];
+        i += 1;
+    }
+    execute_line(&command, len);
+    let code = term().last_exit;
+    let pipe = term().stdin_pipe;
+    if pipe != usize::MAX {
+        crate::pipe::close_read(pipe);
+    }
+    term().used = false;
+    task::finish(code);
 }
 
 fn set_focused(active: bool) {
@@ -513,6 +560,10 @@ fn execute_line(line: &[u8; LINE_MAX], len: usize) {
         body[i] = line[i];
         i += 1;
     }
+    if let Some(cut) = find_pipe(&body, len) {
+        run_pipe(&body, len, cut);
+        return;
+    }
     if let Some(cut) = find_redirect(&body, len) {
         if !begin_redirect(&body[cut + 1..len]) {
             return;
@@ -524,6 +575,127 @@ fn execute_line(line: &[u8; LINE_MAX], len: usize) {
     }
     execute_body(&body, body_len);
     end_redirect();
+}
+
+fn find_pipe(line: &[u8], len: usize) -> Option<usize> {
+    let mut i = 0;
+    while i < len {
+        if line[i] == b'|' {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// 左の出力をパイプへ送り、右を窓なしの子ターミナルで同時に動かす。
+fn run_pipe(line: &[u8], len: usize, cut: usize) {
+    let mut left_end = cut;
+    while left_end > 0 && line[left_end - 1] == b' ' {
+        left_end -= 1;
+    }
+    let mut right_start = cut + 1;
+    while right_start < len && line[right_start] == b' ' {
+        right_start += 1;
+    }
+    if left_end == 0 || right_start >= len {
+        print_err("pipe: need two commands");
+        print_err_newline();
+        term().last_exit = 1;
+        return;
+    }
+    let Some(pipe) = crate::pipe::create() else {
+        print_err("pipe: cannot open");
+        print_err_newline();
+        term().last_exit = 1;
+        return;
+    };
+    let host = term_index();
+    let Some(child) = spawn_pipe_child(&line[right_start..len], pipe, host) else {
+        crate::pipe::release(pipe);
+        print_err("pipe: cannot start");
+        print_err_newline();
+        term().last_exit = 1;
+        return;
+    };
+    term().pipe_out = pipe;
+    task::set_current_pipes(None, Some(pipe));
+    let mut left = [0u8; LINE_MAX];
+    let mut i = 0;
+    while i < left_end {
+        left[i] = line[i];
+        i += 1;
+    }
+    execute_body(&left, left_end);
+    term().pipe_out = usize::MAX;
+    task::set_current_pipes(None, None);
+    crate::pipe::finish_write(pipe);
+    let code = task::wait_finish(child);
+    crate::pipe::release(pipe);
+    term().last_exit = code;
+}
+
+fn term_index() -> usize {
+    let id = task::current_id();
+    unsafe {
+        let mut i = 0;
+        while i < TERM_COUNT {
+            if TERMS[i].used && TERMS[i].task == id {
+                return i;
+            }
+            i += 1;
+        }
+    }
+    0
+}
+
+fn spawn_pipe_child(command: &[u8], pipe: usize, host: usize) -> Option<u64> {
+    let index = unsafe {
+        let mut found = None;
+        let mut i = 0;
+        while i < TERM_COUNT {
+            if !TERMS[i].used {
+                found = Some(i);
+                break;
+            }
+            i += 1;
+        }
+        found.unwrap_or(TERM_COUNT)
+    };
+    if index >= MAX_TERMS || command.is_empty() {
+        return None;
+    }
+    let enabled = crate::interrupt::enabled();
+    crate::interrupt::disable();
+    let task = task::new_task(task_entry, 64 * 1024, 1);
+    task::set_pipes(task, Some(pipe), None);
+    unsafe {
+        TERMS[index] = Terminal::new();
+        TERMS[index].used = true;
+        TERMS[index].windowed = false;
+        TERMS[index].focused = false;
+        TERMS[index].exit_after = true;
+        TERMS[index].stdin_pipe = pipe;
+        TERMS[index].host = host;
+        TERMS[index].task = task;
+        let mut n = command.len();
+        if n > LINE_MAX {
+            n = LINE_MAX;
+        }
+        let mut i = 0;
+        while i < n {
+            TERMS[index].command[i] = command[i];
+            i += 1;
+        }
+        TERMS[index].command_len = n;
+        if index == TERM_COUNT {
+            TERM_COUNT = index + 1;
+        }
+    }
+    if enabled {
+        crate::interrupt::enable();
+    }
+    Some(task)
 }
 
 fn execute_body(line: &[u8; LINE_MAX], len: usize) {
@@ -539,11 +711,20 @@ fn execute_body(line: &[u8; LINE_MAX], len: usize) {
         arg_start += 1;
     }
     let cmd = &line[..cmd_end];
+    if cmd != b"echo" {
+        term().last_exit = 0;
+    }
     if cmd == b"echo" {
         if arg_start < len {
-            print_bytes(&line[arg_start..len]);
+            let arg = &line[arg_start..len];
+            if arg == b"$?" {
+                print_i32(term().last_exit);
+            } else {
+                print_bytes(arg);
+            }
         }
         newline();
+        term().last_exit = 0;
         return;
     }
     if cmd == b"clear" {
@@ -579,6 +760,7 @@ fn execute_body(line: &[u8; LINE_MAX], len: usize) {
     print_err("no such command: ");
     print_err_bytes(cmd);
     print_err_newline();
+    term().last_exit = 1;
 }
 
 fn memstat() {
@@ -602,6 +784,7 @@ fn cat(name: &[u8]) {
     if name.is_empty() {
         print_err("cat: need a file name");
         print_err_newline();
+        term().last_exit = 1;
         return;
     }
     let text = unsafe { core::str::from_utf8_unchecked(name) };
@@ -616,6 +799,7 @@ fn cat(name: &[u8]) {
             print_err("file not found: ");
             print_err_bytes(name);
             print_err_newline();
+            term().last_exit = 1;
         }
     }
 }
@@ -648,9 +832,7 @@ fn run_app(line: &[u8; LINE_MAX], len: usize, cmd_end: usize) -> bool {
     task::set_redirect(None);
     match result {
         Some(ret) => {
-            print_err("app exited. ret = ");
-            print_err_i32(ret);
-            print_err_newline();
+            term().last_exit = ret;
             true
         }
         None => false,
@@ -693,6 +875,7 @@ fn ls(path: &[u8]) {
         print_err("no such file: ");
         print_err_bytes(path);
         print_err_newline();
+        term().last_exit = 1;
         return;
     };
     if entry.is_dir() {
@@ -706,6 +889,7 @@ fn ls(path: &[u8]) {
         print_err("not a directory: ");
         print_err_bytes(path);
         print_err_newline();
+        term().last_exit = 1;
         return;
     }
     print_str(entry.name_str());
@@ -805,23 +989,32 @@ fn print_str(text: &str) {
 /// エラーと終了の知らせ。リダイレクト中も画面へ出す。
 fn print_err(text: &str) {
     let saved = term().redirect_on;
+    let pipe = term().pipe_out;
     term().redirect_on = false;
+    term().pipe_out = usize::MAX;
     print_str(text);
     term().redirect_on = saved;
+    term().pipe_out = pipe;
 }
 
 fn print_err_bytes(bytes: &[u8]) {
     let saved = term().redirect_on;
+    let pipe = term().pipe_out;
     term().redirect_on = false;
+    term().pipe_out = usize::MAX;
     print_bytes(bytes);
     term().redirect_on = saved;
+    term().pipe_out = pipe;
 }
 
 fn print_err_newline() {
     let saved = term().redirect_on;
+    let pipe = term().pipe_out;
     term().redirect_on = false;
+    term().pipe_out = usize::MAX;
     newline();
     term().redirect_on = saved;
+    term().pipe_out = pipe;
 }
 
 fn print_err_i32(value: i32) {
@@ -928,6 +1121,10 @@ fn decode_utf8(bytes: &[u8]) -> (char, usize) {
 }
 
 fn print_bytes(bytes: &[u8]) {
+    if term().pipe_out != usize::MAX {
+        let _ = crate::pipe::write(term().pipe_out, bytes);
+        return;
+    }
     if term().redirect_on {
         write_redirect(bytes);
         return;
@@ -951,6 +1148,10 @@ fn print_bytes(bytes: &[u8]) {
 }
 
 fn put_char(c: u8) {
+    if term().pipe_out != usize::MAX {
+        let _ = crate::pipe::write(term().pipe_out, &[c]);
+        return;
+    }
     if term().redirect_on {
         write_redirect(&[c]);
         return;
@@ -961,7 +1162,7 @@ fn put_char(c: u8) {
 fn put_glyph(c: char) {
     let width_cols = if crate::kanji::char_width(c) == 16 { 2 } else { 1 };
     let (id, x, y) = {
-        let t = term();
+        let t = screen();
         if !t.windowed {
             return;
         }
@@ -969,7 +1170,7 @@ fn put_glyph(c: char) {
             // 行末に全角が入らないときは、先に改行する。
             drop_cursor_for_wrap();
         }
-        let t = term();
+        let t = screen();
         (t.layer, inner_x(t.cursor_x), inner_y(t.cursor_y))
     };
     erase_cursor();
@@ -989,12 +1190,12 @@ fn put_glyph(c: char) {
     crate::interrupt::enable();
     request_rect(x, y, width_cols * 8, 16);
     let wrap = {
-        let t = term();
+        let t = screen();
         t.cursor_x += width_cols;
         t.cursor_x >= COLS
     };
     if wrap {
-        term().cursor_x = 0;
+        screen().cursor_x = 0;
         newline();
     } else {
         draw_cursor(true);
@@ -1004,7 +1205,7 @@ fn put_glyph(c: char) {
 
 /// 全角が行末に入らないとき、カーソルだけ次の行へ送る。
 fn drop_cursor_for_wrap() {
-    let t = term();
+    let t = screen();
     if !t.windowed {
         return;
     }
@@ -1018,11 +1219,15 @@ fn drop_cursor_for_wrap() {
 }
 
 fn newline() {
+    if term().pipe_out != usize::MAX {
+        let _ = crate::pipe::write(term().pipe_out, b"\n");
+        return;
+    }
     if term().redirect_on {
         write_redirect(b"\n");
         return;
     }
-    let t = term();
+    let t = screen();
     if !t.windowed {
         return;
     }

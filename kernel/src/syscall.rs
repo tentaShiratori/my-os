@@ -281,6 +281,10 @@ fn put_string(fd: u64, text: u64, len: u64) -> (u64, u64) {
             crate::terminal::write_app(bytes);
             (len, 0)
         }
+        Some(crate::task::FileDesc::Pipe { id, write: true }) => {
+            let wrote = crate::pipe::write(id, bytes);
+            (wrote as u64, 0)
+        }
         Some(crate::task::FileDesc::File {
             entry_offset,
             offset,
@@ -683,6 +687,18 @@ fn read_file(fd: u64, buf: u64, len: u64) -> (u64, u64) {
     }
     match crate::task::desc_of(fd) {
         Some(crate::task::FileDesc::Terminal) if fd == 0 => read_stdin(buf),
+        Some(crate::task::FileDesc::Pipe { id, write: false }) => {
+            let mut n = len as usize;
+            if n > 4096 {
+                n = 4096;
+            }
+            let mut tmp = [0u8; 4096];
+            let got = crate::pipe::read(id, &mut tmp[..n]);
+            unsafe {
+                core::ptr::copy_nonoverlapping(tmp.as_ptr(), buf as *mut u8, got);
+            }
+            (got as u64, 0)
+        }
         Some(crate::task::FileDesc::File {
             entry_offset,
             offset,

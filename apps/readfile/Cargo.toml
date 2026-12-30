@@ -1,0 +1,12 @@
+[package]
+name = "readfile"
+version = "0.1.0"
+edition = "2021"
+description = "ファイルの先頭数行を表示するアプリ"
+
+[dependencies]
+syscall = { path = "../syscall" }
+
+[[bin]]
+name = "readfile"
+path = "src/main.rs"

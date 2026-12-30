@@ -21,6 +21,8 @@
 //! | 0x80000009 | 0x09 | CloseWindow | レイヤ |
 //! | 0x8000000a | 0x0a | ReadEvent | イベントの並び, 最大件数 |
 //! | 0x8000000b | 0x0b | CreateTimer | モード, 通知値, ミリ秒 |
+//! | 0x8000000c | 0x0c | OpenFile | パス, フラグ |
+//! | 0x8000000d | 0x0d | ReadFile | fd, バッファ, 長さ |
 //!
 //! 戻り値は RAX に値、RDX にエラー番号。エラー 0 が成功。
 
@@ -59,6 +61,10 @@ pub const SYS_CLOSE_WINDOW: u64 = 0x09;
 pub const SYS_READ_EVENT: u64 = 0x0a;
 /// アプリ用のタイマを作る。
 pub const SYS_CREATE_TIMER: u64 = 0x0b;
+/// ファイルを開く。
+pub const SYS_OPEN_FILE: u64 = 0x0c;
+/// ファイルを読む。
+pub const SYS_READ_FILE: u64 = 0x0d;
 
 /// レイヤ番号の上位に立てると、その場では画面へ写さない。
 const LAYER_NO_REDRAW: u64 = 1 << 32;
@@ -76,6 +82,7 @@ const KEY_Q: u8 = 20;
 /// モードのビット0が1なら、いまから数える。
 const TIMER_RELATIVE: u64 = 1;
 
+const ENOENT: u64 = 2;
 const E2BIG: u64 = 7;
 const EBADF: u64 = 9;
 const EFAULT: u64 = 14;
@@ -200,6 +207,8 @@ extern "sysv64" fn syscall_handler(
         SYS_CLOSE_WINDOW => close_window(arg1),
         SYS_READ_EVENT => read_event(arg1, arg2),
         SYS_CREATE_TIMER => create_timer(arg1, arg2, arg3),
+        SYS_OPEN_FILE => open_file(arg1, arg2),
+        SYS_READ_FILE => read_file(arg1, arg2, arg3),
         _ => (0, EINVAL),
     };
     unsafe {
@@ -578,6 +587,55 @@ fn key_event(ascii: u8, keycode: u8, modifier: u8, press: bool) -> Option<AppEve
         arg3: if press { 1 } else { 0 },
         arg4: 0,
     })
+}
+
+/// ファイルを開き、fd を返す。書き込みは受け付けない。
+fn open_file(path: u64, flags: u64) -> (u64, u64) {
+    if flags != 0 {
+        return (0, EINVAL);
+    }
+    let Some(bytes) = user_cstr(path) else {
+        return (0, EFAULT);
+    };
+    let Ok(text) = core::str::from_utf8(bytes) else {
+        return (0, EINVAL);
+    };
+    let (found, post_slash) = crate::fat::find_path(text);
+    let Some(entry) = found else {
+        return (0, ENOENT);
+    };
+    if post_slash || entry.is_dir() {
+        return (0, ENOENT);
+    }
+    let fd = crate::task::alloc_fd(entry.cluster, entry.size);
+    if fd == 0 {
+        return (0, EINVAL);
+    }
+    (fd, 0)
+}
+
+/// fd から読む。戻り値は読めたバイト数。
+fn read_file(fd: u64, buf: u64, len: u64) -> (u64, u64) {
+    let Some(file) = crate::task::file_of(fd) else {
+        return (0, EBADF);
+    };
+    if buf < APP_BASE {
+        return (0, EFAULT);
+    }
+    if len == 0 {
+        return (0, 0);
+    }
+    let mut n = len as usize;
+    if n > 1024 {
+        n = 1024;
+    }
+    let mut tmp = [0u8; 1024];
+    let got = crate::fat::read_at(file.first_cluster, file.size, file.offset, &mut tmp[..n]);
+    unsafe {
+        core::ptr::copy_nonoverlapping(tmp.as_ptr(), buf as *mut u8, got);
+    }
+    crate::task::advance_fd(fd, got as u32);
+    (got as u64, 0)
 }
 
 /// アプリ用タイマを作る。戻り値は、実際の期限をミリ秒に直した値。
